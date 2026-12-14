@@ -21,3 +21,4 @@ pub mod html;
 pub mod ltp;
 pub mod ndb;
 pub mod repair;
+pub mod split;

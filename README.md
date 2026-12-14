@@ -106,6 +106,8 @@ pstfree.exe archive.pst --verify     what is wrong with it
 pstfree.exe archive.pst --find invoice           every message that mentions it
 pstfree.exe mailbox.ost --rebuild archive.pst    an OST, written out as a PST
 pstfree.exe old.pst --rebuild new.pst            an ANSI PST, written out as Unicode
+pstfree.exe big.pst --split parts --max-size 2GB  cut into parts of at most 2GB
+pstfree.exe big.pst --split parts --by year       one PST a year
 ```
 
 **This is a password-protected PST.** No password was set, supplied or requested:
@@ -147,6 +149,7 @@ libpff refuses to open `torn.pst` and reads all four messages out of `fixed.pst`
 | `--find <text>` | every message whose subject, sender or body mentions it |
 | `--export <dir> [--format eml\|mbox\|msg] [--folder <name>]` | write the mail out, all of it or one folder |
 | `--rebuild <out.pst>` | write a clean copy with a fresh index — from an `.ost`, a converted `.pst` |
+| `--split <dir> [--max-size 2GB] [--by year\|quarter\|month\|<dates>]` | cut it into several PSTs, by size, by date or both; every message in exactly one part, the original only ever read |
 | `--verify` | check every checksum, and what a sweep would recover |
 | `--salvage` | on any command: ignore the header's index and rebuild it |
 | `--version` | which build this is |
@@ -186,7 +189,16 @@ converts an **ANSI PST** — Outlook 97 to 2002 — to the modern Unicode format
 2GB ceiling that generation of files is stuck behind. See
 [docs/converting.md](docs/converting.md).
 
-**The window** does all of it too. Folders, messages and bodies; a search box; export in any
+**Split** — `--split` cuts a PST into several, at most a given size each, one a year,
+quarter or month, between dates you name, or by date and then by size. Every folder goes
+into every part; every message goes into exactly one, byte for byte; each folder's
+contents table is cut down to list only that part's mail. Then every part is read back
+against the source, and the split only says it worked if every message is in exactly one
+part and identical there. **The original is only ever read**: it is opened read-only,
+no part can be created over an existing file, and its size and timestamp are checked
+afterwards. See [docs/splitting.md](docs/splitting.md).
+
+**The window** does all of it too, except splitting, which is command-line only for now. Folders, messages and bodies; a search box; export in any
 of the three formats, or of one folder or one message; repair to a new `.pst`; and a
 plain-language report of everything wrong with the file rather than a count of it. The long
 jobs run on their own thread with a live count, so a mailbox-sized repair neither freezes
@@ -251,7 +263,7 @@ The full list, including the places the first reading of the spec was wrong, is 
 
 ## How it is tested
 
-68 tests, against a real PST, a real 2013 OST and a real password-protected PST — the
+82 tests, against a real PST, a real 2013 OST and a real password-protected PST — the
 public fixtures from [freepst], fetched by `tests\fetch-fixtures.ps1` — plus an ANSI PST
 this repo builds itself, because there is no public one to fetch. Test files are never
 committed, because real PSTs contain real mail; the tests skip rather than fail when they
@@ -268,6 +280,7 @@ can offer about its own recovery, in [docs/testing.md](docs/testing.md).
 - [docs/repair.md](docs/repair.md) — how recovery works, and writing the file back out
 - [docs/converting.md](docs/converting.md) — OST to PST, and the one thing that makes it hard
 - [docs/exporting.md](docs/exporting.md) — `.eml`, `.mbox`, `.msg`, and the rules
+- [docs/splitting.md](docs/splitting.md) — by size or by date, and why the original cannot change
 - [docs/testing.md](docs/testing.md) — libpff head-to-head, fuzzing, ground truth
 - [docs/findings.md](docs/findings.md) — what the spec got right, and what it omits
 - [docs/roadmap.md](docs/roadmap.md) — milestones, and what is left
