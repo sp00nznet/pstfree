@@ -197,8 +197,7 @@ has shipped since 2001 rather than the ones from 1995, the font the rest of the 
 using rather than the stock bitmap one, an icon, a toolbar, and a window that is sharp on a
 scaled display. None of that needed a build script or a dependency — the manifest is
 embedded by the linker and the icons are drawn from geometry by
-[asset-forge](https://github.com/sp00nznet/asset-forge)'s `ui_icons.py`, the same generator
-opennote's toolbar uses.
+the same generator opennote's toolbar uses.
 
 **Not in scope** — writing to a live Outlook profile, MAPI, Exchange, and new Outlook's own
 undocumented local store. Reading a file is a different job from being a mail client.
