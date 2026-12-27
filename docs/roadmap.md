@@ -30,9 +30,11 @@ Updated as things land. Nothing is claimed until it runs.
 | 21 | Search in the window without freezing it | ✅ done — a job, with progress, like export |
 | 22 | Every code page Windows knows, as the message declares it | ✅ done — `MultiByteToWideChar`, no charset library |
 | 20 | A rebuild opened by Outlook rather than by libpff | 🟡 once, by a user ([#1](https://github.com/sp00nznet/pstfree/issues/1)) — after SCANPST, and after the store fixes |
-| 26 | A converted OST's store: no phantom password, and the mailbox where Outlook looks for it | ✅ done — from issue #1 |
+| 26 | A converted OST's store: no phantom password, and the mailbox where Outlook looks for it | ✅ done — from issue #1, and confirmed in Outlook by its reporter |
+| 27 | Split a PST by size or by date | ✅ done — by [@siame](https://github.com/siame), [#2](https://github.com/sp00nznet/pstfree/pull/2) |
+| 28 | Rebuild heaps too big for a PST's pages when converting | ✅ done — libpff agrees; waiting on SCANPST from the reporters of [#1](https://github.com/sp00nznet/pstfree/issues/1) and [#3](https://github.com/sp00nznet/pstfree/issues/3) |
 
-68 tests, verified against a real PST, a real 2013 OST and a real password-protected PST —
+83 tests, verified against a real PST, a real 2013 OST and a real password-protected PST —
 the public fixtures from freepst, fetched by `tests\fetch-fixtures.ps1` — plus a synthetic
 ANSI PST, since no public one exists. Test files are not committed, because real PSTs
 contain real mail; the tests skip rather than fail when they are absent.
@@ -50,5 +52,6 @@ not — it is maildir text, with no PST, no attachment and nothing Outlook wrote
 | 18 | ANSI proven against a file Outlook 97 wrote | One real ANSI `.pst` |
 | 19 | Where FMap and FPMap pages recur, settled rather than worked around | A PST over 125MB written by Outlook |
 | 25 | Valid allocation maps, so Outlook opens a rebuild without SCANPST first | The work, plus someone with Outlook to try it — the reporter of #1 offered |
+| 29 | Split from the window, not only the command line | Nothing but the work |
 | 23 | Build a PST out of a maildir, to test search, export and rebuild at 500,000 messages | Nothing but the work: the Enron corpus is the input. The result is a PST this project wrote, so it tests scale and not compatibility |
 | 24 | A provenance view: sender beside sent-on-behalf-of, the `Received` chain, creator and last modifier | Nothing but the work. Shows the evidence a message carries; does not claim to judge it |

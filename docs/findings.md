@@ -234,9 +234,10 @@ too far.
   An HID names an allocation as (which block, which allocation) — MS-PST 2.3.1.1 — so a
   stream concatenated and re-split into neat 8176-byte pieces would leave every property
   context and every table pointing at the wrong place. It would open, parse, and answer
-  wrongly, which is worse than failing. So the original block boundaries are kept and a
-  block is divided only when it is too big for a PST to hold; when that happens and the
-  block is a heap, it is reported rather than done quietly. The test asserts the stream
+  wrongly, which is worse than failing. So a heap that fits keeps its original block
+  boundaries, and since v0.6.0 one that does not is taken apart and rebuilt. Before that it
+  was cut and the cut reported, which SCANPST refuses outright (issues #1 and #3). The test
+  asserts the stream
   comes back **block for block**, not merely byte for byte, because a bytes-only
   comparison would sail straight past exactly this.
 
@@ -244,8 +245,14 @@ too far.
   measurement said two of 442 blocks inflate to 46,397 bytes, and that was a carve of the
   whole file including space that had been released. Of the 310 blocks the live index
   names, none is over 8176 and the biggest heap is 5,226. The format allows far bigger and
-  a real mailbox will have them; this fixture does not, so the splitting path is checked
-  by construction rather than by the fixture.
+  a real mailbox will have them; this fixture does not, so that path is checked by grafting
+  a 3,000-message folder onto it, in `tests/big_heaps.rs`.
+
+- **A 4K-page OST lays out its heap ids differently, and MS-PST does not say so.** 14 bits
+  of allocation index and 13 of block number, where every other format has 11 and 16: a
+  64KB page holds more allocations than 11 bits can count. It is invisible until a heap has
+  a second page or a 2,048th allocation, which no fixture's does, so pstfree misread those
+  until v0.6.0. libpff and XstReader both have it.
 
 - **The 32MB rebuild ceiling was a specification gap, and it did not need closing.** A PST
   reserves fixed slots for four kinds of allocation map page, and a rebuild that put a

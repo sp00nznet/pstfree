@@ -1264,6 +1264,11 @@ impl Pst {
         self.page.size == 512 && !self.page.narrow
     }
 
+    /// Whether heap ids here are the 4K-page format's. See [`crate::ltp::Heap`].
+    pub(crate) fn wide_heaps(&self) -> bool {
+        self.page.size == 4096
+    }
+
     /// Every block in the file, in B-tree order.
     pub fn blocks(&mut self) -> Vec<Block> {
         let mut out = Vec::new();

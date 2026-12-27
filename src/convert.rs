@@ -29,16 +29,17 @@
 //! allocations by *which block* they are in (MS-PST 2.3.1.1, the `hidBlockIndex` field of
 //! an HID). Re-splitting a stream at different offsets would leave every one of those
 //! pointing at the wrong place, and the file would parse and give back the wrong answers,
-//! which is worse than failing. So a block is only ever divided when it is too big for
-//! the target format to hold, and when that happens and the block is a heap, it is
-//! reported rather than done quietly.
+//! which is worse than failing. So a heap that fits is never touched, and one that does not is taken
+//! apart and rebuilt by [`crate::repage`], which knows where every reference in it is. An
+//! OST's heap pages run to 64KB, so any folder with a few thousand messages has one.
 //!
 //! Nothing is re-encoded: the output declares `NDB_CRYPT_NONE` and its blocks are written
 //! plain. The encoding is keyless and protects nothing — that is the whole argument of
 //! this project — so preserving it would be work in exchange for nothing.
 
-use crate::ltp::{bth_records, is_inline, read_node_pc, Heap, NID_ROOT_FOLDER};
+use crate::ltp::{read_node_pc, Heap, NID_ROOT_FOLDER};
 use crate::ndb::{crc32, Node, Pst};
+use crate::repage::{fit, pc, raw_props, Hnid, Props};
 use crate::repair::{
     build_tree, pad, place_aligned, put16, put32, put64, sig, Rebuilt, AMAP_EVERY, AMAP_FIRST,
     BBTENTRY, BLOCK_ALIGN, ESSENTIAL, MAP_SLOTS, NBTENTRY, OFF_BID_NEXT_B, OFF_BID_NEXT_P, PAGE,
@@ -114,14 +115,20 @@ pub(crate) struct Loaded {
     pub(crate) subs: Vec<(u32, Loaded)>,
 }
 
-/// Read a node, or a subnode, and everything under it.
-pub(crate) fn load(
-    pst: &mut Pst,
-    data: u64,
-    sub: u64,
-    nid: u32,
-    depth: u32,
-) -> Result<Loaded, String> {
+/// Read a node and everything under it, laid out the way a Unicode PST would hold it.
+///
+/// A Unicode PST's own nodes come back exactly as they are. An OST's or an ANSI PST's are
+/// put through [`fit`], which leaves alone whatever already fits.
+pub(crate) fn load(pst: &mut Pst, n: &Node, problems: &mut Vec<String>) -> Result<Loaded, String> {
+    let l = load_raw(pst, n.bid_data, n.bid_sub, n.nid, 0)?;
+    if pst.is_small_page() {
+        return Ok(l);
+    }
+    let what = format!("node 0x{:X}", n.nid);
+    Ok(fit(l, pst.wide_heaps(), &what, problems))
+}
+
+fn load_raw(pst: &mut Pst, data: u64, sub: u64, nid: u32, depth: u32) -> Result<Loaded, String> {
     if depth > MAX_NEST {
         return Err(format!(
             "subnode trees nest more than {MAX_NEST} deep under node 0x{nid:X} — \
@@ -140,7 +147,7 @@ pub(crate) fn load(
     list.sort_by_key(|(k, _)| *k);
     let mut subs = Vec::with_capacity(list.len());
     for (sub_nid, s) in list {
-        subs.push((sub_nid, load(pst, s.data, s.sub, nid, depth + 1)?));
+        subs.push((sub_nid, load_raw(pst, s.data, s.sub, nid, depth + 1)?));
     }
     Ok(Loaded { data, subs })
 }
@@ -189,12 +196,12 @@ impl Out {
     /// Runs the real writer with output switched off and then winds every counter back,
     /// so the answer is exact — alignment, map slots, XBLOCKs and all — rather than an
     /// estimate that could disagree with the file by a block at the worst moment.
-    pub(crate) fn measure(&mut self, nodes: &[(u32, &Loaded)]) -> Result<(u64, u64), String> {
+    pub(crate) fn measure(&mut self, nodes: &[&Loaded]) -> Result<(u64, u64), String> {
         let (pos, next, problems) = (self.pos, self.next, self.problems.len());
         self.dry = true;
         let mut r = Ok((0, 0));
-        for (nid, node) in nodes {
-            r = self.put(node, *nid, "");
+        for node in nodes {
+            r = self.put(node);
             if r.is_err() {
                 break;
             }
@@ -209,14 +216,9 @@ impl Out {
 
     /// Write a loaded node: its data stream, then its subnode tree. Returns the two ids
     /// its NBTENTRY names.
-    pub(crate) fn put(
-        &mut self,
-        node: &Loaded,
-        nid: u32,
-        what: &str,
-    ) -> Result<(u64, u64), String> {
-        let data = self.put_stream(&node.data, what)?;
-        let sub = self.put_subtree(&node.subs, nid, what)?;
+    pub(crate) fn put(&mut self, node: &Loaded) -> Result<(u64, u64), String> {
+        let data = self.put_stream(&node.data)?;
+        let sub = self.put_subtree(&node.subs)?;
         Ok((data, sub))
     }
 
@@ -279,30 +281,12 @@ impl Out {
 
     /// Lay a node's data stream out again, and return the id that now names all of it.
     ///
-    /// The stream comes in already decoded and inflated, as the list of blocks it was
-    /// stored in. That list is kept: see the note at the top about heaps addressing
-    /// themselves by block number.
-    pub(crate) fn put_stream(&mut self, blocks: &[Vec<u8>], what: &str) -> Result<u64, String> {
+    /// The stream comes in already decoded, inflated and in pieces that fit: see
+    /// [`load`], and the note at the top about heaps addressing themselves by block number.
+    fn put_stream(&mut self, blocks: &[Vec<u8>]) -> Result<u64, String> {
         let mut parts: Vec<(u64, u64)> = Vec::new(); // (bid, bytes it holds)
         for b in blocks {
-            if b.len() <= MAX_DATA {
-                parts.push((self.block(b, false)?, b.len() as u64));
-                continue;
-            }
-            // Too big for the target format, so it has to come apart. Fine for a message
-            // body or an attachment, which are addressed by offset across the whole
-            // stream; not fine for a heap, whose contents point at each other by block.
-            if b.len() > 2 && b[2] == 0xEC {
-                self.problems.push(format!(
-                    "{what}: a {}-byte heap block had to be divided to fit a PST's 8176-byte \
-                     limit. Heaps address themselves by block number, so anything stored in \
-                     that one may now read back wrong.",
-                    b.len()
-                ));
-            }
-            for chunk in b.chunks(MAX_DATA) {
-                parts.push((self.block(chunk, false)?, chunk.len() as u64));
-            }
+            parts.push((self.block(b, false)?, b.len() as u64));
         }
         match parts.len() {
             0 => Ok(0),
@@ -343,58 +327,12 @@ impl Out {
         self.block(&body, true)
     }
 
-    /// [`Out::put_subtree`], read from the source as it goes rather than from memory. Writes
-    /// the same blocks in the same order, so the two produce the same file.
-    fn copy_subtree(
-        &mut self,
-        pst: &mut Pst,
-        src: u64,
-        nid: u32,
-        depth: u32,
-    ) -> Result<u64, String> {
-        if src == 0 {
-            return Ok(0);
-        }
-        if depth > MAX_NEST {
-            return Err(format!(
-                "subnode trees nest more than {MAX_NEST} deep under node 0x{nid:X} — \
-                 the file points at itself"
-            ));
-        }
-        let mut subs: Vec<(u32, crate::ndb::Sub)> = pst.subnodes(src)?.into_iter().collect();
-        subs.sort_by_key(|(k, _)| *k);
-        let mut entries = Vec::new();
-        for (sub_nid, s) in subs {
-            let what = format!("node 0x{nid:X}, subnode 0x{sub_nid:X}");
-            let blocks = pst.node_blocks(s.data)?;
-            let data = self.put_stream(&blocks, &what)?;
-            drop(blocks);
-            let below = self.copy_subtree(pst, s.sub, nid, depth + 1)?;
-            entries.push((sub_nid, data, below));
-        }
-        if entries.is_empty() {
-            return Ok(0);
-        }
-        self.slblock(&entries)
-    }
-
     /// Rebuild a node's subnode tree: every subnode's own data and its own subnodes, then
     /// a fresh SLBLOCK naming them. MS-PST 2.2.2.8.3.3.
-    pub(crate) fn put_subtree(
-        &mut self,
-        subs: &[(u32, Loaded)],
-        nid: u32,
-        what: &str,
-    ) -> Result<u64, String> {
+    fn put_subtree(&mut self, subs: &[(u32, Loaded)]) -> Result<u64, String> {
         let mut entries = Vec::new();
         for (sub_nid, s) in subs {
-            let what = if what.is_empty() {
-                String::new()
-            } else {
-                format!("node 0x{nid:X}, subnode 0x{sub_nid:X}")
-            };
-            let data = self.put_stream(&s.data, &what)?;
-            let below = self.put_subtree(&s.subs, nid, &what)?;
+            let (data, below) = self.put(s)?;
             entries.push((*sub_nid, data, below));
         }
         if entries.is_empty() {
@@ -456,13 +394,6 @@ const PID_PST_PASSWORD: u16 = 0x67FF;
 /// The message store's node. MS-PST 2.4.1.
 const NID_MESSAGE_STORE: u32 = 0x21;
 
-/// Where a property's value lives: in the record itself, in the heap, or in a subnode.
-pub(crate) enum Hnid {
-    Inline(u32),
-    Heap(Vec<u8>),
-    Sub(u32),
-}
-
 /// An OST's message store, made into one a PST can be opened with.
 ///
 /// An OST does not carry the store properties that say where the folders are, because
@@ -476,37 +407,10 @@ pub(crate) enum Hnid {
 /// So the store is the one node rebuilt rather than copied: every property it had, then
 /// the three entry ids, a display name if it has none, the mask saying which of those
 /// are valid, and a password of 0.
-fn pst_store(pst: &mut Pst, nodes: &[Node], store: &Node) -> Result<Vec<u8>, String> {
-    let mut props = raw_props(pst, store)?;
+fn pst_store(pst: &mut Pst, nodes: &[Node], l: &Loaded) -> Result<Loaded, String> {
+    let mut props = raw_props(&Heap::new(l.data.clone(), false)?)?;
     ost_store_fixes(pst, nodes, &mut props)?;
-    pc_heap(&props)
-}
-
-/// A property context's records as they are stored: each one's type and where its value
-/// lives, with heap values copied out and subnode values left as references. Nothing is
-/// decoded, so writing these back with [`pc_heap`] changes nothing that was not changed.
-pub(crate) type Props = std::collections::BTreeMap<u16, (u16, Hnid)>;
-
-pub(crate) fn raw_props(pst: &mut Pst, node: &Node) -> Result<Props, String> {
-    let heap = Heap::new(pst.node_blocks(node.bid_data)?)?;
-    let (_, records) = bth_records(&heap)?;
-    let mut props = std::collections::BTreeMap::new();
-    for r in records.iter().filter(|r| r.len() >= 8) {
-        let (id, ptype) = (
-            u16::from_le_bytes([r[0], r[1]]),
-            u16::from_le_bytes([r[2], r[3]]),
-        );
-        let raw = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);
-        let v = if is_inline(ptype) {
-            Hnid::Inline(raw)
-        } else if raw & 0x1F == 0 {
-            Hnid::Heap(heap.item(raw)?.to_vec())
-        } else {
-            Hnid::Sub(raw)
-        };
-        props.insert(id, (ptype, v));
-    }
-    Ok(props)
+    pc(&props, l.subs.clone())
 }
 
 /// The store properties an OST lacks and a PST needs. See [`pst_store`].
@@ -593,72 +497,6 @@ fn special_folders(pst: &mut Pst, nodes: &[Node]) -> Result<(u32, u32, u32), Str
     Ok((subtree, wastebasket, finder))
 }
 
-/// A property context in one heap block: the heap header, the B-tree header, its one
-/// leaf of records sorted by property id, the values, and the page map after them.
-/// Laid out as Outlook lays out a store — allocations back to back, the map straight
-/// after the last — so the one written here reads like the ones it wrote.
-pub(crate) fn pc_heap(props: &Props) -> Result<Vec<u8>, String> {
-    let hid = |index: usize| (index as u32) << 5;
-    let mut leaf = Vec::new();
-    let mut values: Vec<&[u8]> = Vec::new();
-    for (id, (ptype, v)) in props {
-        let hnid = match v {
-            Hnid::Inline(x) | Hnid::Sub(x) => *x,
-            Hnid::Heap(b) if b.is_empty() => 0,
-            Hnid::Heap(b) => {
-                values.push(b);
-                hid(2 + values.len()) // 1 is the B-tree header, 2 the leaf
-            }
-        };
-        leaf.extend_from_slice(&id.to_le_bytes());
-        leaf.extend_from_slice(&ptype.to_le_bytes());
-        leaf.extend_from_slice(&hnid.to_le_bytes());
-    }
-    // BTHHEADER: signature, 2-byte keys, 6-byte entries, a leaf with nothing above it.
-    let mut bth = vec![0xB5, 2, 6, 0];
-    bth.extend_from_slice(&hid(2).to_le_bytes());
-
-    let mut out = vec![0u8; 12];
-    let mut offsets = Vec::new();
-    for a in [&bth[..], &leaf[..]].into_iter().chain(values) {
-        offsets.push(out.len() as u16);
-        out.extend_from_slice(a);
-    }
-    offsets.push(out.len() as u16);
-    if out.len() % 2 == 1 {
-        out.push(0);
-    }
-    let map = out.len();
-    out.extend_from_slice(&((offsets.len() - 1) as u16).to_le_bytes()); // cAlloc
-    out.extend_from_slice(&0u16.to_le_bytes()); // cFree
-    for o in &offsets {
-        out.extend_from_slice(&o.to_le_bytes());
-    }
-    if out.len() > MAX_DATA {
-        return Err(format!(
-            "the message store's properties come to {} bytes, more than one block holds",
-            out.len()
-        ));
-    }
-    // HNHDR: the map's offset, 0xEC, 0xBC for a property context, the B-tree header as
-    // the heap's root, and how full this one block is.
-    put16(&mut out, 0, map as u16);
-    out[2] = 0xEC;
-    out[3] = 0xBC;
-    put32(&mut out, 4, hid(1));
-    let fill = fill_level(MAX_DATA - out.len());
-    put32(&mut out, 8, fill as u32);
-    Ok(out)
-}
-
-/// How much room is left in a heap block, in the sixteen steps MS-PST 2.3.1.2 counts in.
-fn fill_level(free: usize) -> u8 {
-    const AT_LEAST: [usize; 15] = [
-        3584, 2560, 2048, 1792, 1536, 1280, 1024, 768, 512, 256, 128, 64, 32, 16, 8,
-    ];
-    AT_LEAST.iter().position(|&n| free >= n).unwrap_or(15) as u8
-}
-
 /// Write an OST or an ANSI PST out as a Unicode PST, node by node.
 pub fn convert(
     pst: &mut Pst,
@@ -688,36 +526,21 @@ pub fn convert(
         on(i as u64 + 1, keep.len() as u64);
         let what = format!("node 0x{:X}", n.nid);
         // A node whose data will not come out of the OST is left out and named, rather
-        // than taking the whole conversion down with it. Its blocks may already be in the
-        // output, unreferenced, which costs space and nothing else.
-        // The store of an OST is rebuilt rather than copied; see `pst_store`. An ANSI
-        // PST's store already is one, with a password its owner may have set.
-        //
-        // Streamed straight across, one data stream at a time, rather than loaded whole: a
-        // message with several large attachments is several large streams, and only one of
-        // them needs to be in memory at once.
-        let mut built = || -> Result<(u64, u64), String> {
-            let mut data = None;
+        // than taking the whole conversion down with it.
+        let built = load(pst, n, &mut o.problems).and_then(|mut l| {
+            // The store of an OST is rebuilt rather than copied; see `pst_store`. An ANSI
+            // PST's store already is one, with a password its owner may have set.
             if n.nid == NID_MESSAGE_STORE && !ansi {
-                match pst_store(pst, &keep, n) {
-                    Ok(heap) => data = Some(o.put_stream(&[heap], &what)?),
+                match pst_store(pst, &keep, &l) {
+                    Ok(store) => l = store,
                     Err(e) => o.problems.push(format!(
                         "The message store was copied as it was, which Outlook will show as \
                          an empty mailbox until SCANPST has been run over it: {e}"
                     )),
                 }
             }
-            let data = match data {
-                Some(d) => d,
-                None => {
-                    let blocks = pst.node_blocks(n.bid_data)?;
-                    o.put_stream(&blocks, &what)?
-                }
-            };
-            let sub = o.copy_subtree(pst, n.bid_sub, n.nid, 0)?;
-            Ok((data, sub))
-        };
-        let built = built();
+            o.put(&l)
+        });
         match built {
             Ok((data, sub)) => {
                 // NBTENTRY: the id, what holds its data, what holds its subnodes, and the
@@ -1027,14 +850,6 @@ mod tests {
             );
         }
         let _ = std::fs::remove_file(out);
-    }
-
-    #[test]
-    fn fill_levels_follow_the_spec_table() {
-        assert_eq!(fill_level(8000), 0);
-        assert_eq!(fill_level(3583), 1);
-        assert_eq!(fill_level(8), 14);
-        assert_eq!(fill_level(7), 15);
     }
 
     /// The two levels no fixture reaches: a stream too long for one XBLOCK, and a node

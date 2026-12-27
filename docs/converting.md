@@ -80,11 +80,29 @@ MS-PST 2.3.1.1. Concatenating a stream and re-splitting it into neat 8176-byte p
 would leave every one of those pointing somewhere else. The file would still open. It
 would still parse. It would give back the wrong answers, which is worse than failing.
 
-So a block is divided only when it is too big for a PST to hold, and when that happens and
-the block is a heap, it is **reported rather than done quietly**. In the test OST no live
-block is over 8176 bytes at all — the biggest heap is 5,226 — so the case is rare enough
-that a message body or an attachment is what usually hits it, and those are addressed by
-offset across the whole stream, where re-splitting is invisible.
+So a heap that already fits goes across byte for byte. One that does not is another matter.
+
+An OST's heap pages are up to 65,512 bytes, so a folder with a few thousand messages has a
+contents table in one or more pages eight times too big. Until v0.6.0 those were cut at
+8176 and the cut was reported. That was honest and useless: every heap page starts with the
+offset of its own allocation map, so each piece after the first began with whatever bytes
+happened to be there. SCANPST said `bad ibHnpm`, then `80040900`, and gave up on the whole
+file. Two people hit it ([#1](https://github.com/sp00nznet/pstfree/issues/1),
+[#3](https://github.com/sp00nznet/pstfree/issues/3)).
+
+Now such a heap is **taken apart and written again** (`src/repage.rs`): the properties, or
+the columns, rows and row index, are read out, laid into 8K pages, and every reference
+between them rewritten to match. A value over 3,580 bytes, which a PST's heap may not
+hold, moves to a subnode. Two things next to the heap needed the same care:
+
+- **A table's rows may not straddle two blocks.** 65,512 bytes of rows cut at 8176 do, so
+  rows out in a subnode are re-packed by whole rows.
+- **Heap ids are laid out differently in a 4K-page OST**: 14 bits of allocation index and 13
+  of block number, against 11 and 16 everywhere else. MS-PST does not say so; libpff and
+  XstReader agree on it. pstfree did not know until this was fixed, so it also could not
+  *read* anything past the first page of a big heap in an OST.
+
+If a heap is too damaged to take apart, it is still cut to fit, and still reported.
 
 ## The check
 
@@ -107,6 +125,12 @@ subnode tree recursively — the same bytes in the same blocks in the same order
 the invariant the heap depends on and which a bytes-only comparison would sail straight
 past.
 
+No public OST has a folder big enough to need its table rebuilt, so `tests/big_heaps.rs`
+makes one: 3,000 messages grafted onto the test OST, in the OST's own format. libpff reads
+the source and the conversion as the same **3,003 messages and 201,437 properties**, and
+cannot open that folder at all in what v0.5.1 wrote from the same file. The test also holds
+the rebuilt heaps to the rules SCANPST named when it refused the old ones.
+
 A second test drives the two levels no fixture reaches: a stream long enough to need an
 XXBLOCK, which is what a 20MB attachment needs and nothing smaller does, and a node with
 more subnodes than one SLBLOCK holds.
@@ -121,8 +145,10 @@ more subnodes than one SLBLOCK holds.
   time. So the store is now the one node rebuilt rather than copied — every property it
   had, plus the entry ids MS-PST 2.4.3.1 requires, pointing at `Root - Mailbox\IPM_SUBTREE`,
   its Deleted Items and `Root - Mailbox\Finder`, and a password of 0. The reporter proved
-  the subtree fix by hand in MFCMAPI before this code existed. The rebuilt build itself
-  has not yet been opened in Outlook; that is the next thing asked of them.
+  the subtree fix by hand in MFCMAPI before this code existed, and then confirmed v0.5.1
+  in Outlook: no password prompt, and straight into the recovered folders after SCANPST.
+- **The rebuilt heaps have not been through SCANPST yet.** They follow its rules as its
+  own messages state them, and libpff reads them. That is not the same as SCANPST saying so.
 - **Outlook still wants SCANPST first**, because the allocation maps go out marked
   invalid and Outlook reads that as a file that was not closed properly.
 - **An OST's sync-state nodes come across.** NID types `0x14`–`0x19` are the OST's record

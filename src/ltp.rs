@@ -70,6 +70,12 @@ pub const ATTACH_BY_VALUE: i64 = 1;
 /// A heap spread over a node's blocks.
 pub struct Heap {
     blocks: Vec<Vec<u8>>,
+    /// Whether heap ids are the 4K-page OST's: 14 bits of allocation index and 13 of
+    /// block number, where every other format has 11 and 16. A 64KB block holds more
+    /// allocations than 11 bits can count. MS-PST does not mention it; libpff and
+    /// XstReader agree on it. Read the usual way, everything past the first block of a
+    /// big folder's table is somewhere else.
+    wide: bool,
     /// What the heap contains: 0xBC for properties, 0x7C for a table.
     pub client_sig: u8,
     /// Heap id of whatever the client considers the root of its structure.
@@ -77,7 +83,7 @@ pub struct Heap {
 }
 
 impl Heap {
-    pub fn new(blocks: Vec<Vec<u8>>) -> Result<Heap, String> {
+    pub fn new(blocks: Vec<Vec<u8>>, wide: bool) -> Result<Heap, String> {
         let b0 = blocks.first().ok_or("node has no data blocks")?;
         if b0.len() < 12 {
             return Err(format!(
@@ -95,6 +101,7 @@ impl Heap {
             client_sig: b0[3],
             user_root: u32le(b0, 4),
             blocks,
+            wide,
         })
     }
 
@@ -111,8 +118,11 @@ impl Heap {
         if hid & 0x1F != 0 {
             return Err(format!("0x{hid:08X} is a subnode id, not a heap id"));
         }
-        let index = ((hid >> 5) & 0x7FF) as usize;
-        let block = (hid >> 16) as usize;
+        let (index, block) = if self.wide {
+            ((hid >> 5 & 0x3FFF) as usize, (hid >> 19) as usize)
+        } else {
+            ((hid >> 5 & 0x7FF) as usize, (hid >> 16) as usize)
+        };
         if index == 0 {
             return Err(format!(
                 "heap id 0x{hid:08X} has allocation index 0, which cannot exist"
@@ -161,7 +171,16 @@ fn u16le_at(b: &[u8], o: usize) -> Result<u16, String> {
 /// Depth is bounded by the header's own level count, so a damaged tree cannot be made to
 /// recurse forever.
 pub(crate) fn bth_records(heap: &Heap) -> Result<(usize, Vec<Vec<u8>>), String> {
-    let h = heap.item(heap.user_root)?;
+    bth_at(heap, heap.user_root).map(|(key, _, records)| (key, records))
+}
+
+/// A B-tree's key width, its entry width, and its leaf records.
+pub(crate) type Bth = (usize, usize, Vec<Vec<u8>>);
+
+/// [`bth_records`] for a tree that is not the heap's root, which a table's row index is
+/// not. The records come back in key order.
+pub(crate) fn bth_at(heap: &Heap, header: u32) -> Result<Bth, String> {
+    let h = heap.item(header)?;
     if h.len() < 8 {
         return Err(format!("B-tree header is {} bytes, expected 8", h.len()));
     }
@@ -193,7 +212,9 @@ pub(crate) fn bth_records(heap: &Heap) -> Result<(usize, Vec<Vec<u8>>), String> 
             }
         }
     }
-    Ok((key, out))
+    // Keys are little-endian numbers, so compared from the last byte back.
+    out.sort_by(|a, b| a[..key].iter().rev().cmp(b[..key].iter().rev()));
+    Ok((key, ent, out))
 }
 
 /// One property value, resolved.
@@ -399,7 +420,7 @@ pub fn read_node_pc(pst: &mut Pst, node: &Node) -> Result<Pc, String> {
 /// Needs the file, not just the heap, because a value too big to fit the heap is stored
 /// out in the subnode tree and has to be fetched from there.
 pub fn read_pc(pst: &mut Pst, bid_data: u64, bid_sub: u64) -> Result<Pc, String> {
-    let heap = Heap::new(pst.node_blocks(bid_data)?)?;
+    let heap = Heap::new(pst.node_blocks(bid_data)?, pst.wide_heaps())?;
     if heap.client_sig != CLIENT_SIG_PC {
         return Err(format!(
             "heap holds client type 0x{:02X}, not a property context",
@@ -647,7 +668,7 @@ impl Row {
 /// however wide it is — a timestamp is eight bytes sitting in the row itself, not a
 /// reference to the heap. Only genuinely variable things go elsewhere.
 pub fn read_tc(pst: &mut Pst, bid_data: u64, bid_sub: u64) -> Result<Tc, String> {
-    let heap = Heap::new(pst.node_blocks(bid_data)?)?;
+    let heap = Heap::new(pst.node_blocks(bid_data)?, pst.wide_heaps())?;
     if heap.client_sig != CLIENT_SIG_TC {
         return Err(format!(
             "heap holds client type 0x{:02X}, not a table context",
@@ -808,8 +829,15 @@ pub fn read_recipients(pst: &mut Pst, bid_sub: u64) -> Vec<Recipient> {
 
 /// Whether a property type is stored somewhere else and referenced, rather than sitting
 /// in the row. Everything of a fixed size lives in the row, however wide.
-pub(crate) fn is_variable(ptype: u16) -> bool {
+fn is_variable(ptype: u16) -> bool {
     matches!(ptype, 0x000D | 0x001E | 0x001F | 0x0102) || ptype & 0x1000 != 0
+}
+
+/// Whether a table cell holds a reference to its value rather than the value. Every
+/// variable-size type does, and so do the fixed-size ones too wide for a row: a GUID's 16
+/// bytes, and a server id. MS-PST 2.3.4.4.1.
+pub(crate) fn points_out(ptype: u16) -> bool {
+    is_variable(ptype) || matches!(ptype, 0x0048 | 0x00FB)
 }
 
 fn decode_inline(ptype: u16, b: &[u8]) -> Value {
@@ -1248,7 +1276,7 @@ mod tests {
 
     #[test]
     fn rejects_a_heap_that_is_not_one() {
-        let e = Heap::new(vec![vec![0u8; 32]])
+        let e = Heap::new(vec![vec![0u8; 32]], false)
             .err()
             .expect("zeroes are not a heap");
         assert!(e.contains("not a heap"), "unhelpful error: {e}");
@@ -1258,7 +1286,7 @@ mod tests {
     fn rejects_a_heap_id_pointing_at_a_block_that_is_not_there() {
         let mut b = vec![0u8; 32];
         b[2] = HN_SIGNATURE;
-        let heap = Heap::new(vec![b]).unwrap();
+        let heap = Heap::new(vec![b], false).unwrap();
         // Block 9 of a one-block node.
         let e = heap.item(0x0009_0020).unwrap_err();
         assert!(e.contains("node has 1"), "unhelpful error: {e}");

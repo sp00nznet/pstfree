@@ -20,5 +20,6 @@ pub mod export;
 pub mod html;
 pub mod ltp;
 pub mod ndb;
+mod repage;
 pub mod repair;
 pub mod split;

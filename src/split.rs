@@ -32,11 +32,10 @@
 //! an error rather than a statistic, and every table checked for rows that point at mail
 //! the part does not hold.
 
-use crate::convert::{
-    finish, load, ost_store_fixes, pc_heap, raw_props, Hnid, Loaded, Out, MAX_DATA,
-};
-use crate::ltp::{civil, is_variable, read_node_pc, read_tc};
+use crate::convert::{finish, load, ost_store_fixes, Loaded, Out, MAX_DATA};
+use crate::ltp::{civil, points_out, read_node_pc, read_tc, Heap};
 use crate::ndb::{crc32, Node, Pst};
+use crate::repage::{pc, raw_props, Hnid};
 use crate::repair::{put32, put64, AMAP_EVERY, MAP_SLOTS, NBTENTRY, PAGE};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -439,7 +438,7 @@ fn split_into(
     let mut structure: Vec<(Node, Loaded)> = Vec::new();
     let mut left_out = Vec::new();
     for n in nodes.iter().filter(|n| n.nid_type() != NID_TYPE_MESSAGE) {
-        match load(pst, n.bid_data, n.bid_sub, n.nid, 0) {
+        match load(pst, n, &mut problems) {
             Ok(l) => structure.push((*n, l)),
             Err(e) => {
                 left_out.push(n.nid);
@@ -506,7 +505,7 @@ fn split_into(
             // What the rest of the part will cost once its last message is in: every
             // structural node as it is now (filtering only ever makes a table smaller),
             // plus slack for the map slots it may have to step over wherever it lands.
-            let all: Vec<(u32, &Loaded)> = structure.iter().map(|(n, l)| (n.nid, l)).collect();
+            let all: Vec<&Loaded> = structure.iter().map(|(_, l)| l).collect();
             let start = o.pos;
             let (end, structure_blocks) = o.measure(&all)?;
             let structure_bytes = slack(end - start);
@@ -527,7 +526,7 @@ fn split_into(
             let mut nbt: Vec<(u64, Vec<u8>)> = Vec::new();
             let mut oversize = false;
             while let Some(m) = it.peek() {
-                let l = match load(pst, m.node.bid_data, m.node.bid_sub, m.node.nid, 0) {
+                let l = match load(pst, &m.node, &mut problems) {
                     Ok(l) => l,
                     Err(e) => {
                         return Err(format!(
@@ -540,7 +539,7 @@ fn split_into(
                     }
                 };
                 if let Some(cap) = plan.max_bytes {
-                    let (end, blocks) = o.measure(&[(m.node.nid, &l)])?;
+                    let (end, blocks) = o.measure(&[&l])?;
                     let nodes_after = structure.len() + members.len() + 1;
                     let blocks_after = o.bbt.len() as u64 + blocks + structure_blocks;
                     let need = end + structure_bytes + trees(nodes_after as u64, blocks_after);
@@ -552,7 +551,7 @@ fn split_into(
                     }
                 }
                 let m = it.next().expect("peeked");
-                let (data, sub) = o.put(&l, m.node.nid, &format!("message 0x{:X}", m.node.nid))?;
+                let (data, sub) = o.put(&l)?;
                 nbt.push((m.node.nid as u64, nbt_entry(&m.node, data, sub)));
                 members.push(m);
                 done += 1;
@@ -727,7 +726,7 @@ fn write_structure(
         let what = format!("node 0x{:X}", n.nid);
         let t = n.nid_type();
         let edited = if n.nid == NID_MESSAGE_STORE {
-            match store(pst, nodes, n, l, label) {
+            match store(pst, nodes, l, label) {
                 Ok(s) => Some(s),
                 Err(e) => {
                     problems.push(format!(
@@ -765,12 +764,12 @@ fn write_structure(
         } else {
             None
         };
-        let (data, sub) = o.put(edited.as_ref().unwrap_or(l), n.nid, &what)?;
+        let (data, sub) = o.put(edited.as_ref().unwrap_or(l))?;
         nbt.push((n.nid as u64, nbt_entry(n, data, sub)));
     }
     for (n, _) in structure {
         if let Some(t) = built.get(&n.nid) {
-            let (data, sub) = o.put(t, n.nid, &format!("node 0x{:X}", n.nid))?;
+            let (data, sub) = o.put(t)?;
             nbt.push((n.nid as u64, nbt_entry(n, data, sub)));
         }
     }
@@ -783,14 +782,8 @@ fn write_structure(
 /// one store from another; two files claiming to be the same store is the kind of thing it
 /// handles by refusing the second. So each part gets a key of its own, the entry ids that
 /// embed the key are rewritten to match, and the display name says which part it is.
-fn store(
-    pst: &mut Pst,
-    nodes: &[Node],
-    n: &Node,
-    l: &Loaded,
-    label: &str,
-) -> Result<Loaded, String> {
-    let mut props = raw_props(pst, n)?;
+fn store(pst: &mut Pst, nodes: &[Node], l: &Loaded, label: &str) -> Result<Loaded, String> {
+    let mut props = raw_props(&Heap::new(l.data.clone(), false)?)?;
     if pst.is_ost && !pst.is_ansi() {
         ost_store_fixes(pst, nodes, &mut props)?;
     }
@@ -833,10 +826,7 @@ fn store(
         props.insert(PID_DISPLAY_NAME, (ptype, Hnid::Heap(bytes)));
     }
 
-    Ok(Loaded {
-        data: vec![pc_heap(&props)?],
-        subs: l.subs.clone(),
-    })
+    pc(&props, l.subs.clone())
 }
 
 /// A heap opened for editing: each block as its header and its allocations.
@@ -850,6 +840,9 @@ struct HeapEdit {
     /// its page map sat on an even offset — kept, so a block is never made a byte longer
     /// than it was by padding it did not have.
     blocks: Vec<(Vec<u8>, Vec<Vec<u8>>, bool)>,
+    /// Where each block's page map was. Every block of a stream but the last is full, so
+    /// on those the map stays put and the room that was freed goes before it.
+    maps: Vec<usize>,
 }
 
 impl HeapEdit {
@@ -859,6 +852,7 @@ impl HeapEdit {
             return Err("its data is not a heap".into());
         }
         let mut out = Vec::with_capacity(blocks.len());
+        let mut maps = Vec::with_capacity(blocks.len());
         for (i, b) in blocks.iter().enumerate() {
             let at = |o: usize| -> Result<usize, String> {
                 b.get(o..o + 2)
@@ -880,8 +874,9 @@ impl HeapEdit {
             let head = b[..offs[0]].to_vec();
             let allocs = offs.windows(2).map(|w| b[w[0]..w[1]].to_vec()).collect();
             out.push((head, allocs, map % 2 == 0));
+            maps.push(map);
         }
-        Ok(HeapEdit { blocks: out })
+        Ok(HeapEdit { blocks: out, maps })
     }
 
     fn user_root(&self) -> u32 {
@@ -925,7 +920,8 @@ impl HeapEdit {
     fn write(&self) -> Vec<Vec<u8>> {
         self.blocks
             .iter()
-            .map(|(head, allocs, even)| {
+            .enumerate()
+            .map(|(i, (head, allocs, even))| {
                 let mut b = head.clone();
                 let mut offs = vec![b.len() as u16];
                 for a in allocs {
@@ -934,6 +930,9 @@ impl HeapEdit {
                 }
                 if *even && b.len() % 2 == 1 {
                     b.push(0);
+                }
+                if i + 1 < self.blocks.len() {
+                    b.resize(self.maps[i], 0);
                 }
                 let map = b.len() as u16;
                 b[0..2].copy_from_slice(&map.to_le_bytes());
@@ -1021,13 +1020,6 @@ impl Cells<'_> {
             }
         }
     }
-}
-
-/// Whether a table cell holds a reference to its value rather than the value. Every
-/// variable-size type does, and so do the fixed-size ones too wide for a row: a GUID's 16
-/// bytes, and a server id. MS-PST 2.3.4.4.1.
-fn points_out(ptype: u16) -> bool {
-    is_variable(ptype) || matches!(ptype, 0x0048 | 0x00FB)
 }
 
 /// A table context with some rows taken out and the rest optionally edited.
@@ -1355,8 +1347,9 @@ pub fn check(
             if s.nid_parent != n.nid_parent {
                 errors.push(format!("{name}: message 0x{:X} moved folder", n.nid));
             }
-            let a = load(src, s.bid_data, s.bid_sub, s.nid, 0);
-            let b = load(&mut p, n.bid_data, n.bid_sub, n.nid, 0);
+            // Whatever a repack costs has been reported by the split already.
+            let a = load(src, &s, &mut Vec::new());
+            let b = load(&mut p, n, &mut Vec::new());
             match (a, b) {
                 (Ok(a), Ok(b)) => {
                     if let Some(d) = differs(&a, &b) {
@@ -1474,7 +1467,6 @@ fn differs(a: &Loaded, b: &Loaded) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ltp::Heap;
 
     #[test]
     fn sizes_read_the_way_people_write_them() {
@@ -1619,6 +1611,7 @@ mod tests {
         head[4..8].copy_from_slice(&hid(1).to_le_bytes());
         let heap = HeapEdit {
             blocks: vec![(head, allocs, true)],
+            maps: vec![0], // one block, which is the last
         }
         .write();
 
@@ -1644,8 +1637,9 @@ mod tests {
 
     /// Read a table back with the reader the rest of pstfree uses, not this module's
     /// editor: every row, and the row index as id -> row number.
+    #[allow(clippy::type_complexity)] // rows, then the index
     fn read_back(l: &Loaded) -> (Vec<(u32, u32, String)>, Vec<(u32, u32)>) {
-        let heap = Heap::new(l.data.clone()).expect("still a heap");
+        let heap = Heap::new(l.data.clone(), false).expect("still a heap");
         let info = heap.item(heap.user_root).expect("TCINFO").to_vec();
         let width = u16::from_le_bytes([info[8], info[9]]) as usize;
         let index = u32::from_le_bytes([info[10], info[11], info[12], info[13]]);
@@ -1670,7 +1664,9 @@ mod tests {
                     .item(u32::from_le_bytes([r[8], r[9], r[10], r[11]]))
                     .unwrap();
                 let units: Vec<u16> = s
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|c| u16::from_le_bytes([c[0], c[1]]))
                     .collect();
                 rows.push((
@@ -1691,7 +1687,7 @@ mod tests {
             }
             let d = heap.item(hid).expect("every index allocation resolves");
             assert!(!d.is_empty(), "the index names a freed allocation");
-            for e in d.chunks_exact(8) {
+            for e in d.as_chunks::<8>().0 {
                 let (k, v) = (
                     u32::from_le_bytes([e[0], e[1], e[2], e[3]]),
                     u32::from_le_bytes([e[4], e[5], e[6], e[7]]),

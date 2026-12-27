@@ -31,6 +31,14 @@ back, and then traced exactly why Outlook did not like the result
 converted store, and both are fixed: it no longer **asks for a password nobody set**, and
 Outlook now **opens straight into the recovered folders** instead of an empty mailbox.
 
+New in v0.6.0: **split a PST** by size or by date with `--split`, written by
+[@siame](https://github.com/siame) and used to get a huge archive into Google Workspace; and
+**an OST's big folders are rebuilt for a PST instead of cut to fit**. Cutting them is what
+ended SCANPST in a fatal `80040900`, reported by
+[@SovereignJPC](https://github.com/SovereignJPC) and
+[@Ganesh8787](https://github.com/Ganesh8787). Everyone who has helped is in
+[CONTRIBUTORS.md](CONTRIBUTORS.md).
+
 **[Download the two executables](https://github.com/sp00nznet/pstfree/releases/latest)** —
 no installer, no runtime, nothing to build. Or build it yourself, it takes one command.
 
@@ -183,7 +191,7 @@ size. See [docs/repair.md](docs/repair.md).
 **Convert** — `--rebuild` on an `.ost` writes a `.pst`. The 4K-page format Outlook 2013 and
 later use for an OST stores blocks compressed and up to 64KB each, where a PST's are plain
 and hold 8176 bytes, so nothing can be copied: every data stream is decoded and laid out
-again. libpff reads the source OST and the converted PST and gets **46 folders, 3 messages
+again, and a folder's table too big for 8K pages is rebuilt for them. libpff reads the source OST and the converted PST and gets **46 folders, 3 messages
 and 202 properties out of each, identical id for id and byte for byte**. The same pass
 converts an **ANSI PST** — Outlook 97 to 2002 — to the modern Unicode format, and lifts the
 2GB ceiling that generation of files is stuck behind. See
@@ -198,7 +206,8 @@ part and identical there. **The original is only ever read**: it is opened read-
 no part can be created over an existing file, and its size and timestamp are checked
 afterwards. See [docs/splitting.md](docs/splitting.md).
 
-**The window** does all of it too, except splitting, which is command-line only for now. Folders, messages and bodies; a search box; export in any
+**The window** does all of it too, except splitting, which is command-line only for now.
+Folders, messages and bodies; a search box; export in any
 of the three formats, or of one folder or one message; repair to a new `.pst`; and a
 plain-language report of everything wrong with the file rather than a count of it. The long
 jobs run on their own thread with a live count, so a mailbox-sized repair neither freezes
@@ -237,7 +246,11 @@ Stated plainly, because a repair tool that overstates itself is the thing this r
 - **Outlook wants SCANPST run over a rebuild before it will open it.** The allocation
   maps go out marked invalid, and Outlook reports that as a file not closed properly.
   SCANPST fixes it in seconds. Writing valid maps would remove the step, and is next.
-  Known because a converted OST has now been opened in Outlook for real (see below).
+  Known because a converted OST has now been opened in Outlook for real
+  ([#1](https://github.com/sp00nznet/pstfree/issues/1)).
+- **The v0.6.0 heap fix has not been through SCANPST yet.** It is checked by SCANPST's own
+  rules, as its error messages state them, and by libpff. The people whose files failed
+  have been asked to try it.
 - **Where FMap and FPMap pages recur is still unknown.** A rebuild works around it instead
   of answering it — it keeps every slot the four map pages could occupy clear, in every
   section of the file, which costs 0.8% and cannot be wrong in the direction that destroys
@@ -262,9 +275,10 @@ The full list, including the places the first reading of the spec was wrong, is 
 
 ## How it is tested
 
-82 tests, against a real PST, a real 2013 OST and a real password-protected PST — the
+83 tests, against a real PST, a real 2013 OST and a real password-protected PST — the
 public fixtures from [freepst], fetched by `tests\fetch-fixtures.ps1` — plus an ANSI PST
-this repo builds itself, because there is no public one to fetch. Test files are never
+this repo builds itself, because there is no public one to fetch, and a 3,000-message folder
+grafted onto the real OST, because no public OST has a folder that big. Test files are never
 committed, because real PSTs contain real mail; the tests skip rather than fail when they
 are absent.
 
@@ -303,7 +317,10 @@ cargo test
   data taken from it directly, and is validated on the way in.
 - **[libpff]** (Joachim Metz), for being the reference every claim here is checked against.
 - **[freepst]** (Bob Rudis), for the public PST/OST test fixtures.
-- **[XstReader]**, **[java-libpst]** and **[libpst]**, for getting there first.
+- **[XstReader]**, **[java-libpst]** and **[libpst]**, for getting there first. How a 4K-page
+  OST numbers its heap allocations is not in MS-PST; it was confirmed in the sources of
+  libpff and XstReader.
+- **[Everyone who has contributed](CONTRIBUTORS.md)** code, testing or a good bug report.
 - [miniz_oxide] and [windows-sys], the only two dependencies, both MIT.
 
 ## The sister projects
