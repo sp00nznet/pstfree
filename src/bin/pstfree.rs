@@ -25,6 +25,10 @@ pstfree - read, export and repair Outlook PST/OST files
   pstfree <file.pst> --rebuild <out.pst>   write a clean copy with a fresh index
   pstfree <file.ost> --convert <out.pst>   convert an OST into a PST (same as --rebuild)
   pstfree <ansi.pst> --rebuild <out.pst>   convert an Outlook 97-2002 PST to Unicode
+  pstfree <file.pst> --split <dir> [--max-size 2GB] [--by year|quarter|month|<dates>]
+                                     cut it into several PSTs, by size, by date or both;
+                                     <dates> is cut points, e.g. 2019-01-01,2022-01-01.
+                                     The original is only ever read, never written.
   pstfree <file.pst> --verify   check every checksum, and what a sweep would recover
   pstfree <file.pst> --nodes    every node in the file
   pstfree <file.pst> --blocks   every block in the file
@@ -153,6 +157,7 @@ fn main() {
                 }
             }
         }
+        Some("--split") => run_split(&mut pst, &nodes, &path, &args),
         Some("--tree") => tree(&mut pst, &nodes),
         Some("--list") => list(&mut pst, &nodes),
         Some("--props") => props(&mut pst, &nodes, args.get(2).map(String::as_str)),
@@ -206,6 +211,125 @@ fn main() {
         }
         None => summary(&path, &pst, &nodes, &blocks),
     }
+}
+
+/// `--split <dir>`: cut the file into parts, check every part against it, and say so.
+fn run_split(pst: &mut Pst, nodes: &[Node], path: &str, args: &[String]) {
+    let Some(dir) = args.get(2).filter(|a| !a.starts_with("--")) else {
+        eprintln!(
+            "--split needs a folder to write the parts into, e.g. --split parts --max-size 2GB"
+        );
+        std::process::exit(2);
+    };
+    let value = |flag: &str| {
+        args.iter()
+            .position(|a| a == flag)
+            .map(|i| args.get(i + 1).cloned().unwrap_or_default())
+    };
+    let mut plan = pstfree::split::Plan::default();
+    if let Some(s) = value("--max-size") {
+        match pstfree::split::parse_size(&s) {
+            Some(n) => plan.max_bytes = Some(n),
+            None => {
+                eprintln!("--max-size takes a size like 2GB, 500MB or 1.5GB, not \"{s}\"");
+                std::process::exit(2);
+            }
+        }
+    }
+    if let Some(s) = value("--by") {
+        match pstfree::split::parse_period(&s) {
+            Ok(p) => plan.by = Some(p),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(2);
+            }
+        }
+    }
+    if plan.max_bytes.is_none() && plan.by.is_none() {
+        eprintln!("--split needs --max-size, --by, or both, e.g. --split parts --by year");
+        std::process::exit(2);
+    }
+
+    // One line per phase, each in the same quiet-for-two-seconds style as every other
+    // long job here, and a line for each part as it is closed, so that a long split shows
+    // where it has got to rather than one number and then nothing.
+    let start = std::time::Instant::now();
+    let (mut reading, mut writing, mut checking) =
+        (bar("reading dates"), bar("split"), bar("checked"));
+    let mut on = |e: pstfree::split::Event| match e {
+        pstfree::split::Event::Reading(done, of) => reading(done, of),
+        pstfree::split::Event::Writing(done, of) => writing(done, of),
+        pstfree::split::Event::Checking(done, of) => checking(done, of),
+        pstfree::split::Event::Wrote(p) => {
+            if start.elapsed() >= std::time::Duration::from_secs(2) {
+                let line = format!(
+                    "  wrote {}: {} message(s), {}",
+                    file_name(&p.path),
+                    p.messages,
+                    human(p.bytes)
+                );
+                // Over the progress line, which has no newline of its own until it ends.
+                eprintln!("\r{line:<64}");
+            }
+        }
+    };
+    let r = match pstfree::split::split(pst, nodes, path, dir, &plan, &mut on) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
+    println!("Split {path} into {} part(s) in {dir}:\n", r.parts.len());
+    println!("{:<44} {:>9} {:>14}  dates", "file", "messages", "bytes");
+    for p in &r.parts {
+        let name = file_name(&p.path);
+        let dates = if p.first == 0 {
+            "undated".to_string()
+        } else {
+            format!(
+                "{} .. {}",
+                &filetime(p.first)[..10],
+                &filetime(p.last)[..10]
+            )
+        };
+        println!("{name:<44} {:>9} {:>14}  {dates}", p.messages, p.bytes);
+    }
+    for p in &r.problems {
+        println!("  - {p}");
+    }
+    println!(
+        "\nChecked: all {} message(s) are in exactly one part and identical to the source; \
+         {} folder table(s) list exactly their part's messages. {path} was only read, \
+         and its size and timestamp are as they were.",
+        r.checked.messages, r.checked.tables
+    );
+    println!(
+        "  Like --rebuild, each part goes out with its allocation maps marked invalid:\n  \
+         Outlook will want SCANPST run over it once before it opens it."
+    );
+}
+
+fn file_name(path: &str) -> String {
+    std::path::Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string())
+}
+
+/// Bytes as a person reads them, in the same binary units `--max-size` takes.
+fn human(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} bytes");
+    }
+    let mut v = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while v >= 1024.0 && unit < UNITS.len() - 1 {
+        v /= 1024.0;
+        unit += 1;
+    }
+    format!("{v:.1} {}", UNITS[unit])
 }
 
 /// The node and block indexes, following the header's B-tree roots.

@@ -532,7 +532,7 @@ impl Pc {
 ///
 /// Done by hand rather than with a date crate: it is one well-known algorithm and the
 /// alternative is a dependency for arithmetic on a number.
-fn civil(ft: u64) -> (i64, i64, i64, i64, i64, i64, usize) {
+pub(crate) fn civil(ft: u64) -> (i64, i64, i64, i64, i64, i64, usize) {
     // FILETIME counts 100ns ticks from 1601; Unix counts seconds from 1970.
     let unix = ft as i64 / 10_000_000 - 11_644_473_600;
     let (days, secs) = (unix.div_euclid(86400), unix.rem_euclid(86400));
@@ -808,7 +808,7 @@ pub fn read_recipients(pst: &mut Pst, bid_sub: u64) -> Vec<Recipient> {
 
 /// Whether a property type is stored somewhere else and referenced, rather than sitting
 /// in the row. Everything of a fixed size lives in the row, however wide.
-fn is_variable(ptype: u16) -> bool {
+pub(crate) fn is_variable(ptype: u16) -> bool {
     matches!(ptype, 0x000D | 0x001E | 0x001F | 0x0102) || ptype & 0x1000 != 0
 }
 
