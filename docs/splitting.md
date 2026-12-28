@@ -139,6 +139,12 @@ second. So each part gets a new key, the store's entry ids that embed the key ar
 rewritten to match, and the store's display name gets the part's label added
 ("Personal Folders (2019)"), so the parts can be told apart when several are open at once.
 
+## From the window
+
+**File → Split into smaller .pst files**, or the arrow on the Export button: one file a year,
+quarter or month, or under 2, 5, 10, 20 or 45 GB each. It is the same split with the same
+check. Any other size, exact dates, or a period and a size together are on the command line.
+
 ## The check
 
 When the parts are written, every one is opened again from disk and held against the
@@ -161,13 +167,13 @@ was only ever read, it is exactly as it was.
 
 - **No part has been opened in Outlook yet.** Each part is written by the same writer as
   the OST conversion, and that has been opened in Outlook for real. The table editing
-  that is new here is checked by pstfree's own reader, against synthetic tables big enough
-  to need a row subnode spanning several blocks and a row index with a level above its
-  leaves. It has not yet been read by libpff or by Outlook. Until it has, keep the
-  original.
-- **Outlook will want SCANPST run over each part once**, as with `--rebuild`. The
-  allocation maps go out marked invalid, and Outlook reads that as a file that was not
-  closed properly.
+  that is new here is checked by pstfree's own reader, and libpff reads a 3,000-message
+  folder split in two as exactly the messages and properties the original had. Until
+  Outlook has too, keep the original.
+- **Outlook should open a part without SCANPST**, since v0.7.0: its allocation maps are
+  valid. Nobody has tried it in Outlook yet.
+- **A part is at least 265KB and grows 248KB at a time**, the stretch one allocation map
+  covers. `--max-size` counts that, so a part never goes over.
 - **Some things that remember a message across the whole mailbox are copied as they
   were:** the search-folder criteria and update queue, reminders, and Outlook's own views.
   A reminder or a search result for a message that is now in another part will not find

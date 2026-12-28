@@ -39,6 +39,13 @@ ended SCANPST in a fatal `80040900`, reported by
 [@Ganesh8787](https://github.com/Ganesh8787). Everyone who has helped is in
 [CONTRIBUTORS.md](CONTRIBUTORS.md).
 
+New in v0.7.0: **every PST it writes has real allocation maps**, so Outlook should open a
+repair, a conversion or a split part without SCANPST first. The window can **split a file**
+too, the Export button has a **menu of every kind of export**, and an `.eml` or `.msg` export
+keeps **empty folders**. Most of that list came from
+[@SovereignJPC](https://github.com/SovereignJPC) in
+[issue #1](https://github.com/sp00nznet/pstfree/issues/1).
+
 **[Download the two executables](https://github.com/sp00nznet/pstfree/releases/latest)** —
 no installer, no runtime, nothing to build. Or build it yourself, it takes one command.
 
@@ -243,18 +250,16 @@ Stated plainly, because a repair tool that overstates itself is the thing this r
   are kept because discarding what you do not understand is the wrong instinct in a
   recovery tool, and because nothing has shown they do any harm. 83 of the 308 nodes in
   the test OST are these.
-- **Outlook wants SCANPST run over a rebuild before it will open it.** The allocation
-  maps go out marked invalid, and Outlook reports that as a file not closed properly.
-  SCANPST fixes it in seconds. Writing valid maps would remove the step, and is next.
-  Known because a converted OST has now been opened in Outlook for real
-  ([#1](https://github.com/sp00nznet/pstfree/issues/1)).
-- **The v0.6.0 heap fix has not been through SCANPST yet.** It is checked by SCANPST's own
-  rules, as its error messages state them, and by libpff. The people whose files failed
-  have been asked to try it.
-- **Where FMap and FPMap pages recur is still unknown.** A rebuild works around it instead
-  of answering it — it keeps every slot the four map pages could occupy clear, in every
-  section of the file, which costs 0.8% and cannot be wrong in the direction that destroys
-  data. Settling it properly needs a PST over 125MB written by Outlook.
+- **The allocation maps new in v0.7.0 have not been through Outlook or SCANPST yet.** Run
+  over the two PSTs here that Outlook wrote, the same code gives Outlook's own maps, bit for
+  bit. That is strong evidence and it is not Outlook opening a rebuild. If it objects to
+  one, run SCANPST over a copy, and please
+  [say so](https://github.com/sp00nznet/pstfree/issues).
+- **The v0.6.0 heap fix has not been through SCANPST yet** either. It is checked by
+  SCANPST's own rules, as its error messages state them, and by libpff. The people whose
+  files failed have been asked to try it.
+- **A PST is never smaller than 265KB**, and grows 248KB at a time, because that is what one
+  allocation map covers. A split part has to fit its limit with that included.
 - **Attachment extraction has never seen a real attachment**, because none of the three
   public fixtures has one.
 - **An HTML body is reduced to text, not rendered.** Tables become their cells in order,
@@ -275,7 +280,7 @@ The full list, including the places the first reading of the spec was wrong, is 
 
 ## How it is tested
 
-83 tests, against a real PST, a real 2013 OST and a real password-protected PST — the
+87 tests, against a real PST, a real 2013 OST and a real password-protected PST — the
 public fixtures from [freepst], fetched by `tests\fetch-fixtures.ps1` — plus an ANSI PST
 this repo builds itself, because there is no public one to fetch, and a 3,000-message folder
 grafted onto the real OST, because no public OST has a folder that big. Test files are never

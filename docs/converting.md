@@ -149,8 +149,16 @@ more subnodes than one SLBLOCK holds.
   in Outlook: no password prompt, and straight into the recovered folders after SCANPST.
 - **The rebuilt heaps have not been through SCANPST yet.** They follow its rules as its
   own messages state them, and libpff reads them. That is not the same as SCANPST saying so.
-- **Outlook still wants SCANPST first**, because the allocation maps go out marked
-  invalid and Outlook reads that as a file that was not closed properly.
+- **Outlook should no longer want SCANPST first.** Since v0.7.0 the allocation maps are
+  filled in and marked valid ([how](repair.md#the-allocation-maps)). Nobody has opened one
+  in Outlook yet.
+- **Every contents table gains five columns.** An OST's have no replication columns
+  (`0x0E30`, `0x0E33`, `0x0E34`, `0x0E3C`, `0x0E3D`) and SCANPST reported all five missing from
+  every folder. They are added with no values in them, in the place Outlook puts them in the
+  template table of a PST it wrote. Every cell that was there is still there.
+- **An Outlook 97–2002 table gets its row index widened.** ANSI numbers rows in 2 bytes and
+  Unicode in 4. Until v0.7.0 the index was copied as it was. pstfree and libpff both read a
+  table without using it, so neither noticed; Outlook looks rows up by it.
 - **An OST's sync-state nodes come across.** NID types `0x14`–`0x19` are the OST's record
   of its conversation with a server and are meaningless in a PST — 83 of the 308 nodes in
   the test file. They are kept, because throwing away what you do not understand is the

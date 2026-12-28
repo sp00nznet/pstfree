@@ -55,9 +55,9 @@ const ANSI_HEADER_LEN: usize = 512;
 /// Where the Unicode header keeps the handful of fields an ANSI one also has, so a
 /// conversion can carry them across. rgnid is 128 bytes; the rest are four each.
 const OFF_UNIQUE: usize = 40;
-const OFF_RGNID: usize = 44;
-const OFF_RGB_FM: usize = 256;
-const OFF_RGB_FP: usize = 384;
+pub(crate) const OFF_RGNID: usize = 44;
+pub(crate) const OFF_RGB_FM: usize = 256;
+pub(crate) const OFF_RGB_FP: usize = 384;
 
 const PTYPE_BBT: u8 = 0x80;
 const PTYPE_NBT: u8 = 0x81;
@@ -392,7 +392,7 @@ pub(crate) fn u16le(b: &[u8], o: usize) -> u16 {
 pub(crate) fn u32le(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
 }
-fn u64le(b: &[u8], o: usize) -> u64 {
+pub(crate) fn u64le(b: &[u8], o: usize) -> u64 {
     let mut a = [0u8; 8];
     a.copy_from_slice(&b[o..o + 8]);
     u64::from_le_bytes(a)
@@ -1267,6 +1267,24 @@ impl Pst {
     /// Whether heap ids here are the 4K-page format's. See [`crate::ltp::Heap`].
     pub(crate) fn wide_heaps(&self) -> bool {
         self.page.size == 4096
+    }
+
+    /// Everything the index reaches, itself included, as (offset, bytes on disk).
+    #[cfg(test)]
+    pub(crate) fn runs(&mut self) -> Vec<(u64, u64)> {
+        let mut pages = HashSet::new();
+        for (root, ptype) in [(self.nbt_root, PTYPE_NBT), (self.bbt_root, PTYPE_BBT)] {
+            self.walk(root, ptype, 0, &mut pages, &mut |_| {});
+        }
+        let size = self.page.size;
+        let mut runs: Vec<_> = pages.into_iter().map(|at| (at, size)).collect();
+        let blocks = self.blocks();
+        runs.extend(
+            blocks
+                .iter()
+                .map(|b| (b.ib, crate::repair::block_span(b.cb))),
+        );
+        runs
     }
 
     /// Every block in the file, in B-tree order.

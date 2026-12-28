@@ -89,13 +89,13 @@ promised.
   OST is full of them — 40 of type `0x14` and 39 of `0x15` in a file with 40 folders, so
   roughly one of each per folder. Best guess is the sync engine's per-folder state, which
   would be OST-only. Currently labelled as undocumented rather than guessed at.
-- **Where FMap and FPMap pages actually recur is still not known**, and a rebuild now
-  works around that rather than answering it — see below. Settling it needs a PST over
-  125MB written by Outlook, which is the one thing no public corpus has.
+- **Whether Outlook accepts the allocation maps.** They match its own bit for bit on the two
+  files here that it wrote ([repair](repair.md#the-allocation-maps)). Nobody has yet opened
+  a file with them in it.
 - **Outlook has opened a conversion once, and asked for SCANPST first.** Issue #1: a real
   OST, converted, opened by the reporter in classic Outlook. It opened after SCANPST and
-  after the two store fixes below. The invalid allocation maps are what SCANPST was for;
-  writing valid ones is the open item. Large rebuilds have still never been opened.
+  after the two store fixes below. The invalid allocation maps are what SCANPST was for,
+  and they are valid since v0.7.0. Large rebuilds have still never been opened.
 - **Encrypted OST.** Per MS-PST the encoding modes are keyless, but Microsoft 365 profiles
   can restrict a local cache in ways this repo hasn't tested. Needs a real sample.
 - **A node whose every surviving index entry is stale still recovers as an older
@@ -253,6 +253,17 @@ too far.
   64KB page holds more allocations than 11 bits can count. It is invisible until a heap has
   a second page or a 2,048th allocation, which no fixture's does, so pstfree misread those
   until v0.6.0. libpff and XstReader both have it.
+
+- **Where FMap and FPMap pages recur was published all along, in code.** MS-PST only draws
+  it. Microsoft's `pstsdk`, in `disk.h`, has `second_fmap_page_location` 0x1F04800 and
+  `second_fpmap_page_location` 0x7C004800, then intervals of 496 and 31,744 AMaps. They
+  match the coverage figures in the prose, and the two never land in the same section.
+- **The header's FMap is not all 0xFF, whatever MS-PST says.** 2.2.2.6 says it MUST be. The
+  PSTs Outlook wrote hold the longest free run in each section there, and zero past the end
+  of the file, and SCANPST checks an FMap's numbers. Written as Outlook writes it.
+- **An ANSI table's row index has 2-byte row numbers and a Unicode one has 4.** The
+  conversion copied it unchanged until v0.7.0. It was found by writing a test for something
+  else, because no reader here looks a row up by its id.
 
 - **The 32MB rebuild ceiling was a specification gap, and it did not need closing.** A PST
   reserves fixed slots for four kinds of allocation map page, and a rebuild that put a

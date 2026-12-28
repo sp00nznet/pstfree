@@ -16,6 +16,7 @@
 //! moves. Everything else in the trailer — the length, the CRC over the data, the id —
 //! describes bytes that did not change, so it is carried across untouched.
 
+use crate::maps::Laid;
 use crate::ndb::{crc32, Block, Node, Pst};
 use std::io::Write;
 
@@ -26,18 +27,11 @@ pub(crate) const AMAP_EVERY: u64 = 253_952;
 
 /// How many 512-byte slots at the head of an AMap section are left to the map pages.
 ///
-/// There are exactly four kinds of map — AMap, PMap, FMap, FPMap — and MS-PST's figure 3
-/// draws them in that order, each one immediately after the last, always at the start of
-/// an AMap section and nowhere else. How *often* the last two recur is the part the
-/// specification only draws: the prose gives the coverage of a page (an FMap ~125MB, an
-/// FPMap ~8GB) and of the header's own copies (32MB and 2GB), which pin the first of each
-/// but not a clean interval, and a rebuild that guessed wrong would have Outlook write a
-/// map straight over a block.
-///
-/// So it does not guess. All four slots are kept clear at the head of every section,
-/// which is a superset of any reading of that figure and costs 2KB in every 248KB — 0.8%
-/// of the file, against the alternative of refusing to rebuild anything over 32MB at all.
-/// Being wrong about an interval is now merely wasteful instead of destructive.
+/// There are exactly four kinds of map — AMap, PMap, FMap, FPMap — always at the start of
+/// an AMap section and nowhere else, and [`crate::maps`] writes each one where it belongs.
+/// All four slots are kept clear in every section whether a map lands there or not. It
+/// costs up to 1.5KB in 248KB, which the maps then say is free, and it means a layout
+/// never depends on getting the older maps' intervals right.
 pub(crate) const MAP_SLOTS: u64 = 4;
 
 pub(crate) const PAGE: u64 = 512;
@@ -104,16 +98,13 @@ pub(crate) fn put64(b: &mut [u8], at: usize, v: u64) {
 
 /// True where a 512-byte slot is spoken for by a map page and a block must not go.
 ///
-/// The maps themselves are left as zeroes: the header goes out marked INVALID_AMAP, which
-/// MS-PST 2.6.1.3.7 defines as "rebuild these before touching the file", so their contents
-/// are Outlook's business. Their *space* is this code's business — a rebuild writes them
-/// wherever the formula says, and anything living there would be overwritten.
+/// The maps go in last, once everything they describe has a place: see [`crate::maps`].
 pub(crate) fn reserved(at: u64) -> bool {
     at >= AMAP_FIRST && (at - AMAP_FIRST) % AMAP_EVERY < MAP_SLOTS * PAGE
 }
 
 /// What a block occupies on disk: its data, the padding to 64 bytes, and the trailer.
-fn block_span(cb: u16) -> u64 {
+pub(crate) fn block_span(cb: u16) -> u64 {
     (cb as u64 + 16).div_ceil(BLOCK_ALIGN) * BLOCK_ALIGN
 }
 
@@ -334,7 +325,7 @@ pub fn rebuild(
     let (bbt_bid, bbt_at, bbt_pages) =
         build_tree(bbt, BBTENTRY, PTYPE_BBT, &mut next, &mut next_bid);
 
-    let eof = next.div_ceil(BLOCK_ALIGN) * BLOCK_ALIGN;
+    let eof = crate::maps::file_end(next);
 
     let mut header = pst.header_bytes()?;
     // A pre-2013 OST is laid out exactly as a PST is — same pages, same blocks, same
@@ -344,33 +335,26 @@ pub fn rebuild(
         put16(&mut header, 8, 0x4D53); // wMagicClient: 'SM'
         put16(&mut header, 12, 19); // wVerClient to match
     }
-    // Everything the rebuild moved or invalidated. The rest of the header is the original
-    // file's and is none of this code's business.
-    put64(&mut header, 184, eof); // ibFileEof
-    put64(&mut header, 216, nbt_bid); // ROOT.BREFNBT
-    put64(&mut header, 224, nbt_at);
-    put64(&mut header, 232, bbt_bid); // ROOT.BREFBBT
-    put64(&mut header, 240, bbt_at);
-    header[248] = 0; // fAMapValid = INVALID_AMAP: rebuild the maps before writing
-    let last_amap = AMAP_FIRST + (eof - AMAP_FIRST) / AMAP_EVERY * AMAP_EVERY;
-    put64(&mut header, 192, last_amap); // ibAMapLast
-    put64(&mut header, 200, 0); // cbAMapFree
-    put64(&mut header, 208, 0); // cbPMapFree
-    put64(&mut header, OFF_BID_NEXT_P, next_bid);
-    put64(&mut header, OFF_BID_NEXT_B, next_bid);
-    // dwCRCPartial covers wMagicClient..+471 and dwCRCFull ..+516, so the full one takes
-    // in bidNextB and has to be computed after it. Neither range includes either CRC field.
-    let partial = crc32(&header[8..8 + 471]);
-    put32(&mut header, 4, partial);
-    let full = crc32(&header[8..8 + 516]);
-    put32(&mut header, 524, full);
+    let pages = nbt_pages.iter().chain(&bbt_pages);
+    let laid = Laid {
+        nbt: (nbt_bid, nbt_at),
+        bbt: (bbt_bid, bbt_at),
+        next_bid,
+        eof,
+        nodes: &mut keep.iter().map(|n| n.nid),
+        runs: &mut placed
+            .iter()
+            .map(|(b, at)| (*at, block_span(b.cb)))
+            .chain(pages.map(|(at, _)| (*at, PAGE))),
+    };
 
     // Everything was placed at a rising offset, so the file can be written straight
-    // through: header, blocks, then the two trees, with the gaps zero-filled as they come.
+    // through: blocks, then the two trees, with the gaps zero-filled as they come. The
+    // maps and the header go in at the end, over the space left for them.
     // Streaming rather than assembling it in memory is what lets the size cap go — a 40GB
     // mailbox is a normal thing to be handed and is not going to fit in a Vec.
     if let Err(e) = write_out(
-        pst, &header, &placed, &nbt_pages, &bbt_pages, eof, out, on, step, steps,
+        pst, header, laid, &placed, &nbt_pages, &bbt_pages, out, on, step, steps,
     ) {
         // A half-written repair looks like a repair. It is a fresh file, so the damaged
         // original is untouched either way, but nobody should be left holding this one.
@@ -393,17 +377,18 @@ pub fn rebuild(
 
 /// Write the laid-out file in one forward pass, re-reading each block from the source.
 ///
-/// `placed` and the tree pages are already in rising offset order, so this never seeks:
+/// `placed` and the tree pages are already in rising offset order, so this only seeks
+/// once it is done, to put in the maps and the header:
 /// it pads to the next offset with zeroes and writes. The gaps are an alignment remainder
 /// or a map slot group, never more than a couple of kilobytes.
 #[allow(clippy::too_many_arguments)] // one write pass, and everything it writes
 fn write_out(
     pst: &mut Pst,
-    header: &[u8],
+    header: Vec<u8>,
+    laid: Laid,
     placed: &[(Block, u64)],
     nbt_pages: &[(u64, Vec<u8>)],
     bbt_pages: &[(u64, Vec<u8>)],
-    eof: u64,
     out: &str,
     on: crate::Progress,
     mut step: u64,
@@ -413,9 +398,6 @@ fn write_out(
     let mut f = std::io::BufWriter::with_capacity(1 << 20, f);
     let mut pos = 0u64;
     let io = |e: std::io::Error| format!("{out}: {e}");
-
-    f.write_all(header).map_err(io)?;
-    pos += header.len() as u64;
 
     for (b, at) in placed {
         step += 1;
@@ -435,8 +417,8 @@ fn write_out(
         f.write_all(page).map_err(io)?;
         pos += page.len() as u64;
     }
-    pad(&mut f, &mut pos, eof).map_err(io)?;
-    f.flush().map_err(io)
+    pad(&mut f, &mut pos, laid.eof).map_err(io)?;
+    crate::maps::seal(&mut f, header, laid).map_err(io)
 }
 
 /// Zero-fill forward to `to`. Nothing is ever placed behind the cursor, so this only ever
@@ -483,19 +465,9 @@ mod tests {
         let after = back.nodes();
         let after_blocks = back.blocks();
 
-        // One warning is expected and is the point: the maps go out marked invalid on
-        // purpose, and a reader is right to say so. Anything *else* means a structure
-        // this code wrote does not check out, since every checksum in the file was
-        // computed over bytes it had just laid down.
-        let unexpected: Vec<_> = back
-            .warnings
-            .iter()
-            .filter(|w| !w.contains("allocation map"))
-            .collect();
-        assert!(
-            unexpected.is_empty(),
-            "a file this wrote should have nothing else wrong with it: {unexpected:?}"
-        );
+        // Every checksum in the file was computed over bytes this had just laid down, so
+        // a single warning means a structure was written wrong.
+        crate::maps::check(out);
         assert_eq!(after.len(), r.nodes, "node count changed on the way back");
         assert_eq!(after_blocks.len(), r.blocks, "block count changed");
 
@@ -592,18 +564,8 @@ mod tests {
             r.bytes
         );
 
-        // The whole point of the exercise: every slot a map page could claim is still
-        // empty, in every section of the file.
-        let written = std::fs::read(out).expect("the rebuild should read back");
-        let mut at = AMAP_FIRST;
-        while at + MAP_SLOTS * PAGE <= written.len() as u64 {
-            let slots = &written[at as usize..(at + MAP_SLOTS * PAGE) as usize];
-            assert!(
-                slots.iter().all(|b| *b == 0),
-                "something was written into the map slots at 0x{at:X}"
-            );
-            at += AMAP_EVERY;
-        }
+        // The whole point of the exercise: every map says exactly what is in its section.
+        crate::maps::check(out);
 
         let mut back = Pst::open(out).expect("a rebuilt file should open");
         assert_eq!(back.blocks().len(), r.blocks, "block count changed");

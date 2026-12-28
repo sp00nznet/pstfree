@@ -520,6 +520,7 @@ fn a_big_ost_folder_becomes_heaps_a_pst_can_hold() {
         r.problems
     );
     for p in &r.parts {
+        assert!(p.bytes <= 16 << 20, "{} is {} bytes", p.path, p.bytes);
         let mut pst = Pst::open(&p.path).unwrap();
         let n = *pst.nodes().iter().find(|n| n.nid == contents.nid).unwrap();
         for b in pst.node_blocks(n.bid_data).unwrap().iter().rev().skip(1) {

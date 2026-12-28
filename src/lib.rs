@@ -19,6 +19,7 @@ pub mod crypt;
 pub mod export;
 pub mod html;
 pub mod ltp;
+mod maps;
 pub mod ndb;
 mod repage;
 pub mod repair;

@@ -94,12 +94,8 @@ repair path parses a property or a heap, which is exactly why it cannot corrupt 
 Precisely one byte of a copied block changes: a block trailer carries `wSig`, computed
 from the block's own offset and id, and the offset is what a rebuild moves. The length,
 the CRC over the data and the id all describe bytes that did not change, so they cross
-over untouched. The allocation maps go out marked `INVALID_AMAP`, which is not a fudge but
-the state MS-PST 2.6.1.3.7 defines for "rebuild these before writing". In practice Outlook
-reports such a file as not closed properly and wants it repaired first, and SCANPST does
-that in seconds — learnt from issue #1, the first time a rebuild was opened in Outlook at
-all. Writing valid maps would remove that step; it is on the roadmap. Their *slots* are still reserved, because a rebuild writes them at fixed offsets
-and anything living there would be overwritten.
+over untouched. The allocation maps are written new, from the same list of
+offsets the index is.
 
 The proof is not that pstfree can read what pstfree wrote, which proves nothing at all:
 
@@ -128,8 +124,8 @@ which a PST stops being a test file and starts being somebody's mailbox.
 
 Two things put it there. The first was that the whole rebuilt file was assembled in memory
 before being written, which is fine for 32MB and absurd for 40GB. That is now a single
-forward pass — the header, then the blocks in the order they were placed, then the two
-trees — re-reading each block off the source as it goes and zero-filling the gaps. Nothing
+forward pass — the blocks in the order they were placed, then the two trees, then the maps
+and the header over the space left for them — re-reading each block off the source as it goes and zero-filling the gaps. Nothing
 larger than one block is ever held.
 
 The second was the allocation maps. A PST reserves fixed slots through the file for four
@@ -146,6 +142,11 @@ every section** — 2KB in every 248KB, or 0.8% of the file. That is a superset 
 reading of the figure. Being wrong about an interval now wastes half a kilobyte instead of
 destroying a block, and the ceiling has nothing left to hold it up.
 
+Those two intervals are known now. Microsoft's own `pstsdk` has them as constants: the second
+FMap at `0x1F04800` and one every 496 AMaps after, the second FPMap at `0x7C004800` and one
+every 31,744. Both agree with the coverage MS-PST gives. The slots are all still kept clear,
+because it costs nothing now: the maps mark the ones with no map in them as free space.
+
 The sweeps had to keep up too. Carving tests every 64-byte boundary in the file, and one
 read call each is 600 million of them on a 40GB file; both sweeps now read a megabyte at a
 time and work out of the buffer. On a 400MB file that took a sweep from 14 seconds to 0.4.
@@ -155,6 +156,32 @@ rebuilt in 3.5 seconds into a **726MB PST across 2,996 AMap sections** — every
 all 2,996 still empty, all 89,750 blocks re-read and matched against their own checksums,
 and the result opened by libpff, which reads the mail back out of it. That is 23 times past
 the size this used to refuse at.
+
+## The allocation maps
+
+A PST keeps a bitmap of itself, one bit for each 64 bytes, and Outlook writes new mail where
+a bit is clear. Until v0.7.0 a rebuild left the bitmaps blank and marked them invalid. That is
+a state MS-PST defines, and it had two costs. Outlook said the file was not closed properly.
+And SCANPST took the blank maps at their word: the logs on issue #1 show it finding every
+page and block "not allocated in AMAP", calling all 4,164 nodes invalid, and rebuilding the
+whole index from a sweep.
+
+Now they are filled in and marked valid. That is not a claim to make lightly, because a clear
+bit over a live block is a block Outlook will write over. So:
+
+- The bits come from the offsets the index is built from, and nowhere else.
+- **The same code, run over the two test PSTs that Outlook wrote, gives the maps Outlook
+  wrote, bit for bit.** The one difference is accounted for: pages Outlook sets aside for its
+  index in advance, which its own page map lists.
+- A separate script sharing no code with this one walked the index of every kind of output,
+  up to a 37MB rebuild with an FMap page in it, and found no block, page or map overlapping
+  another and no bit out of place.
+
+The header's per-type node counters are raised to cover every node in the file as well. A
+damaged header can be behind its own nodes, and nothing else will look now before Outlook
+gives a new message an old one's id.
+
+What it has not had is Outlook. If it objects to a rebuild, run SCANPST over a copy.
 
 ## From the window
 

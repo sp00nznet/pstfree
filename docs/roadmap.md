@@ -34,14 +34,20 @@ Updated as things land. Nothing is claimed until it runs.
 | 27 | Split a PST by size or by date | ✅ done — by [@siame](https://github.com/siame), [#2](https://github.com/sp00nznet/pstfree/pull/2) |
 | 28 | Rebuild heaps too big for a PST's pages when converting | ✅ done — libpff agrees; waiting on SCANPST from the reporters of [#1](https://github.com/sp00nznet/pstfree/issues/1) and [#3](https://github.com/sp00nznet/pstfree/issues/3) |
 
-83 tests, verified against a real PST, a real 2013 OST and a real password-protected PST —
+| 25 | Valid allocation maps, so Outlook opens a rebuild without SCANPST first | ✅ done — the same code reproduces Outlook's own maps bit for bit; waiting on somebody with Outlook |
+| 19 | Where FMap and FPMap pages recur | ✅ settled — Microsoft's `pstsdk` has both numbers |
+| 29 | Split from the window, not only the command line | ✅ done — by year, quarter, month or five sizes |
+| 30 | Empty folders in an `.eml` or `.msg` export, and every export under the toolbar button | ✅ done — both from [#1](https://github.com/sp00nznet/pstfree/issues/1) |
+| 31 | The five columns SCANPST calls missing from every converted folder | ✅ done — laid out as Outlook lays them out |
+
+87 tests, verified against a real PST, a real 2013 OST and a real password-protected PST —
 the public fixtures from freepst, fetched by `tests\fetch-fixtures.ps1` — plus a synthetic
 ANSI PST, since no public one exists. Test files are not committed, because real PSTs
 contain real mail; the tests skip rather than fail when they are absent.
 
 ## What is left
 
-Nothing on this list is promised. The first three are blocked on the same thing: a file
+Nothing on this list is promised. The first two are blocked on the same thing: a file
 nobody has yet handed over. The CMU Enron corpus looked like it might be that file and is
 not — it is maildir text, with no PST, no attachment and nothing Outlook wrote in it. See
 [findings](findings.md#the-enron-corpus-and-what-it-can-and-cannot-test).
@@ -50,8 +56,5 @@ not — it is maildir text, with no PST, no attachment and nothing Outlook wrote
 |---|---|---|
 | 17 | Attachments proven against a real one | Any PST with an attachment in it |
 | 18 | ANSI proven against a file Outlook 97 wrote | One real ANSI `.pst` |
-| 19 | Where FMap and FPMap pages recur, settled rather than worked around | A PST over 125MB written by Outlook |
-| 25 | Valid allocation maps, so Outlook opens a rebuild without SCANPST first | The work, plus someone with Outlook to try it — the reporter of #1 offered |
-| 29 | Split from the window, not only the command line | Nothing but the work |
 | 23 | Build a PST out of a maildir, to test search, export and rebuild at 500,000 messages | Nothing but the work: the Enron corpus is the input. The result is a PST this project wrote, so it tests scale and not compatibility |
 | 24 | A provenance view: sender beside sent-on-behalf-of, the `Received` chain, creator and last modifier | Nothing but the work. Shows the evidence a message carries; does not claim to judge it |

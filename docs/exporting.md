@@ -14,7 +14,9 @@
 ```
 
 One directory per folder, one `.eml` per message — RFC 5322 with MIME, which Thunderbird,
-Outlook, `mutt` and everything else will open. Attachments are included as MIME parts.
+Outlook, `mutt` and everything else will open. Attachments are included as MIME parts. A
+folder with nothing in it still gets its directory, so the tree that comes out is the one
+that went in; `--format mbox` skips it, since an empty archive says nothing.
 
 `--format mbox` writes one file per folder instead, with messages concatenated the way
 mail archives keep them. Lines that begin `From ` are escaped, and so are ones that already

@@ -245,20 +245,106 @@ pub(crate) fn pc(props: &Props, subs: Vec<(u32, Loaded)>) -> Result<Loaded, Stri
     Ok(h.finish(CLIENT_SIG_PC, root))
 }
 
+/// The columns SCANPST wants in every contents table and an OST's do not have: the
+/// replication ids, 0x0E30 to 0x0E3D, in the order Outlook adds them. It named all five
+/// for every folder in every log on issue #1. The template table in `dist-list.pst`,
+/// which Outlook wrote, has them laid out just as [`add_columns`] does it.
+pub(crate) const REPLICATION: [u32; 5] = [
+    0x0E30_0102,
+    0x0E33_0014,
+    0x0E34_0102,
+    0x0E3D_0102,
+    0x0E3C_0102,
+];
+
+/// Give a table's header the columns it is missing. Returns how many bytes each row gains
+/// and where, or nothing if the table is as it should be.
+///
+/// New cells go at the end of the 4-and-8-byte group, so the 2-byte, 1-byte and existence
+/// groups behind it move along. No row has a value for any of them, and its existence
+/// bits, which are new too, say so.
+fn add_columns(info: &mut Vec<u8>) -> Option<(usize, usize)> {
+    let mut cols: Vec<[u8; 8]> = info[22..22 + info[1] as usize * 8].as_chunks().0.to_vec();
+    let at = u16le(info, 2) as usize;
+    let missing: Vec<u32> = REPLICATION
+        .into_iter()
+        .filter(|t| cols.iter().all(|c| u32le(c, 0) != *t))
+        .collect();
+    let mut bit = cols.iter().map(|c| c[7] as usize + 1).max().unwrap_or(0);
+    if missing.is_empty() || bit + missing.len() > 255 {
+        return None;
+    }
+    let size = |t: u32| if t & 0xFFFF == 0x0014 { 8 } else { 4 };
+    let gain: usize = missing.iter().map(|t| size(*t)).sum();
+    for c in &mut cols {
+        let ib = u16le(c, 4) as usize;
+        if ib >= at {
+            put16(c, 4, (ib + gain) as u16);
+        }
+    }
+    let mut ib = at;
+    for t in missing {
+        let mut c = [0u8; 8];
+        put32(&mut c, 0, t);
+        put16(&mut c, 4, ib as u16);
+        c[6] = size(t) as u8;
+        c[7] = bit as u8;
+        cols.push(c);
+        ib += size(t);
+        bit += 1;
+    }
+    cols.sort_by_key(|c| u32le(c, 0));
+    // TCINFO: where each group ends, and last the row's width with its existence bits.
+    let ceb = u16le(info, 6) as usize + gain;
+    for group in [2, 4, 6] {
+        let end = u16le(info, group) as usize + gain;
+        put16(info, group, end as u16);
+    }
+    let width = (ceb + bit.div_ceil(8)).max(u16le(info, 8) as usize + gain);
+    put16(info, 8, width as u16);
+    info[1] = cols.len() as u8;
+    info.truncate(22);
+    info.extend(cols.concat());
+    Some((at, gain))
+}
+
+/// A table's column tags, in the order they are stored.
+#[cfg(test)]
+pub(crate) fn columns(pst: &mut crate::ndb::Pst, n: &crate::ndb::Node) -> Vec<u32> {
+    let heap = Heap::new(pst.node_blocks(n.bid_data).unwrap(), false).unwrap();
+    let info = heap.item(heap.user_root).unwrap();
+    let cols = info[22..].as_chunks::<8>().0;
+    cols.iter().map(|c| u32le(c, 0)).collect()
+}
+
 /// A table context, taken apart and written again. MS-PST 2.3.4.
 ///
 /// The rows keep their order, so the row index still sends each id to the right number
 /// and its records go across as they are. What changes is every cell that names a value
 /// by heap id. Returns the table, and how many cells named something that is not there.
-fn table(heap: &Heap, mut subs: Vec<(u32, Loaded)>) -> Result<(Loaded, usize), String> {
+fn table(
+    heap: &Heap,
+    mut subs: Vec<(u32, Loaded)>,
+    contents: bool,
+) -> Result<(Loaded, usize), String> {
     let mut info = heap.item(heap.user_root)?.to_vec();
     if info.len() < 22 || info.len() < 22 + info[1] as usize * 8 {
         return Err("its header is cut short".into());
     }
     let (ceb, width) = (u16le(&info, 6) as usize, u16le(&info, 8) as usize);
     let (index, rows) = (u32le(&info, 10), u32le(&info, 14));
-    if ceb < 4 || ceb > width || width > MAX_DATA {
-        return Err("its header does not describe rows that fit".into());
+    if ceb < 4 || ceb > width || u16le(&info, 2) as usize > ceb {
+        return Err("its header does not describe a row".into());
+    }
+    let from = width;
+    let gain = if contents {
+        add_columns(&mut info)
+    } else {
+        None
+    };
+    let (ceb, width) = (u16le(&info, 6) as usize, u16le(&info, 8) as usize);
+    if width > MAX_DATA {
+        return Err("its rows are too wide for a block".into());
     }
     let out_of_row: Vec<(usize, usize)> = info[22..]
         .as_chunks::<8>()
@@ -290,15 +376,25 @@ fn table(heap: &Heap, mut subs: Vec<(u32, Loaded)>) -> Result<(Loaded, usize), S
     let new_index = if index == 0 {
         0
     } else {
-        let (key, ent, records) = bth_at(heap, index)?;
+        let (key, mut ent, mut records) = bth_at(heap, index)?;
+        // An ANSI file numbers its rows in 2 bytes and a Unicode one in 4: TCROWID,
+        // MS-PST 2.3.4.3.1.
+        if ent == 2 {
+            ent = 4;
+            records.iter_mut().for_each(|r| r.extend([0, 0]));
+        }
         h.bth(key, ent, &records)?
     };
 
     let mut lost = 0;
     let mut out = Vec::new();
     // Whole rows a block, and whatever is left at the end of one is padding.
-    for r in blocks.iter().flat_map(|b| b.chunks_exact(width)) {
+    for r in blocks.iter().flat_map(|b| b.chunks_exact(from)) {
         let mut r = r.to_vec();
+        if let Some((at, n)) = gain {
+            r.splice(at..at, std::iter::repeat_n(0, n));
+            r.resize(width, 0);
+        }
         for &(ib, bit) in &out_of_row {
             let v = u32le(&r, ib);
             let set = r[ceb + bit / 8] & (0x80 >> (bit % 8)) != 0;
@@ -350,7 +446,14 @@ fn fits(data: &[Vec<u8>]) -> bool {
 
 /// Make a node read out of an OST or an ANSI PST into one a Unicode PST can hold, and
 /// everything under it. `wide` says its heap ids are the 4K-page OST's; see [`Heap`].
-pub(crate) fn fit(l: Loaded, wide: bool, what: &str, problems: &mut Vec<String>) -> Loaded {
+/// `contents` says it is a folder's contents table, which needs [`REPLICATION`].
+pub(crate) fn fit(
+    l: Loaded,
+    wide: bool,
+    contents: bool,
+    what: &str,
+    problems: &mut Vec<String>,
+) -> Loaded {
     let mut l = l;
     // Set for a table whose rows are already in place, so they are not packed as a stream.
     let mut done = None;
@@ -358,18 +461,28 @@ pub(crate) fn fit(l: Loaded, wide: bool, what: &str, problems: &mut Vec<String>)
     if head.len() >= 12 && head[2] == 0xEC {
         let client = head[3];
         let rebuilt = Heap::new(l.data.clone(), wide).and_then(|heap| {
-            let rows = heap
+            let info = heap
                 .item(heap.user_root)
                 .ok()
-                .filter(|i| client == CLIENT_SIG_TC && i.len() >= 18)
-                .map(|i| u32le(i, 14));
+                .filter(|i| client == CLIENT_SIG_TC && i.len() >= 22);
+            let rows = info.map(|i| u32le(i, 14));
+            let lacks = contents
+                && info.is_some_and(|i| {
+                    let cols = i[22..].as_chunks::<8>().0;
+                    REPLICATION
+                        .iter()
+                        .any(|t| cols.iter().all(|c| u32le(c, 0) != *t))
+                });
             let row_blocks = l.subs.iter().find(|(k, _)| Some(*k) == rows);
-            if fits(&l.data) && row_blocks.is_none_or(|(_, s)| fits(&s.data)) {
+            let narrow = info
+                .and_then(|i| heap.item(u32le(i, 10)).ok())
+                .is_some_and(|b| b.len() == 8 && b[2] == 2);
+            if !lacks && !narrow && fits(&l.data) && row_blocks.is_none_or(|(_, s)| fits(&s.data)) {
                 return Ok(None);
             }
             match client {
                 CLIENT_SIG_PC => pc(&raw_props(&heap)?, l.subs.clone()).map(|t| Some((t, 0))),
-                CLIENT_SIG_TC => table(&heap, l.subs.clone()).map(Some),
+                CLIENT_SIG_TC => table(&heap, l.subs.clone(), contents).map(Some),
                 c => Err(format!(
                     "it holds client type 0x{c:02X}, which has no layout here"
                 )),
@@ -412,7 +525,13 @@ pub(crate) fn fit(l: Loaded, wide: bool, what: &str, problems: &mut Vec<String>)
             if Some(k) == done {
                 return (k, s);
             }
-            let s = fit(s, wide, &format!("{what}, subnode 0x{k:X}"), problems);
+            let s = fit(
+                s,
+                wide,
+                false,
+                &format!("{what}, subnode 0x{k:X}"),
+                problems,
+            );
             (k, s)
         })
         .collect();

@@ -133,11 +133,8 @@ fn main() {
                     }
                     if r.missing.is_empty() {
                         println!(
-                            "  The allocation maps are marked invalid, which is the documented \
-                             way to say\n  'rebuild these before writing'. Outlook reports \
-                             such a file as not closed\n  properly: run SCANPST over it first, \
-                             which takes seconds. Reading the\n  new file back here will \
-                             report that one thing, and it is meant to."
+                            "  The allocation maps are filled in and valid, so Outlook should \
+                             open this as\n  it is. If it objects, run SCANPST over a copy."
                         );
                     } else {
                         // Handing back a file that silently will not open is the exact
@@ -305,8 +302,8 @@ fn run_split(pst: &mut Pst, nodes: &[Node], path: &str, args: &[String]) {
         r.checked.messages, r.checked.tables
     );
     println!(
-        "  Like --rebuild, each part goes out with its allocation maps marked invalid:\n  \
-         Outlook will want SCANPST run over it once before it opens it."
+        "  Each part has valid allocation maps, so Outlook should open it as it is. If it\n  \
+         objects, run SCANPST over a copy."
     );
 }
 
@@ -757,8 +754,8 @@ fn run_export(
     if st.attachments > 0 {
         println!("{} attachment(s) included.", st.attachments);
     }
-    if st.failed > 0 {
-        println!("\n{} message(s) could not be written:", st.failed);
+    if !st.errors.is_empty() {
+        println!("\n{} thing(s) could not be written:", st.errors.len());
         for e in &st.errors {
             println!("  - {e}");
         }

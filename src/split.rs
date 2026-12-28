@@ -34,6 +34,7 @@
 
 use crate::convert::{finish, load, ost_store_fixes, Loaded, Out, MAX_DATA};
 use crate::ltp::{civil, points_out, read_node_pc, read_tc, Heap};
+use crate::maps::file_end;
 use crate::ndb::{crc32, Node, Pst};
 use crate::repage::{pc, raw_props, Hnid};
 use crate::repair::{put32, put64, AMAP_EVERY, MAP_SLOTS, NBTENTRY, PAGE};
@@ -510,9 +511,11 @@ fn split_into(
             let (end, structure_blocks) = o.measure(&all)?;
             let structure_bytes = slack(end - start);
             if let Some(cap) = plan.max_bytes {
-                let least = start
-                    + structure_bytes
-                    + trees(structure.len() as u64 + 1, structure_blocks + 1);
+                let least = file_end(
+                    start
+                        + structure_bytes
+                        + trees(structure.len() as u64 + 1, structure_blocks + 1),
+                );
                 if least > cap {
                     return Err(format!(
                         "a part cannot be made under {cap} bytes: the folders, tables and \
@@ -542,7 +545,8 @@ fn split_into(
                     let (end, blocks) = o.measure(&[&l])?;
                     let nodes_after = structure.len() + members.len() + 1;
                     let blocks_after = o.bbt.len() as u64 + blocks + structure_blocks;
-                    let need = end + structure_bytes + trees(nodes_after as u64, blocks_after);
+                    let need =
+                        file_end(end + structure_bytes + trees(nodes_after as u64, blocks_after));
                     if need > cap {
                         if !members.is_empty() {
                             break; // this part is full; the message starts the next one
@@ -1972,7 +1976,7 @@ mod tests {
 
     #[test]
     fn a_pst_splits_by_size_and_every_part_fits() {
-        let cap = 140 * 1024;
+        let cap = 271_360; // one AMap section, the smallest a PST can be
         let Some(r) = split_fixture(
             "tests/data/dist-list.pst",
             Plan {
@@ -1983,10 +1987,7 @@ mod tests {
         ) else {
             return;
         };
-        assert!(
-            r.parts.len() > 1,
-            "a cap this size should need more than one part"
-        );
+        // More than one part needs more mail than this has: tests/big_heaps.rs does that.
         for p in &r.parts {
             assert!(p.bytes <= cap, "{} is {} bytes", p.path, p.bytes);
         }

@@ -29,7 +29,7 @@
 //! allocations by *which block* they are in (MS-PST 2.3.1.1, the `hidBlockIndex` field of
 //! an HID). Re-splitting a stream at different offsets would leave every one of those
 //! pointing at the wrong place, and the file would parse and give back the wrong answers,
-//! which is worse than failing. So a heap that fits is never touched, and one that does not is taken
+//! which is worse than failing. So a heap that fits is not touched, bar a table a PST needs more of (see [`crate::repage`]), and one that does not is taken
 //! apart and rebuilt by [`crate::repage`], which knows where every reference in it is. An
 //! OST's heap pages run to 64KB, so any folder with a few thousand messages has one.
 //!
@@ -38,14 +38,14 @@
 //! this project — so preserving it would be work in exchange for nothing.
 
 use crate::ltp::{read_node_pc, Heap, NID_ROOT_FOLDER};
-use crate::ndb::{crc32, Node, Pst};
+use crate::maps::Laid;
+use crate::ndb::{crc32, u16le, u64le, Node, Pst};
 use crate::repage::{fit, pc, raw_props, Hnid, Props};
 use crate::repair::{
-    build_tree, pad, place_aligned, put16, put32, put64, sig, Rebuilt, AMAP_EVERY, AMAP_FIRST,
-    BBTENTRY, BLOCK_ALIGN, ESSENTIAL, MAP_SLOTS, NBTENTRY, OFF_BID_NEXT_B, OFF_BID_NEXT_P, PAGE,
-    PTYPE_BBT, PTYPE_NBT,
+    block_span, build_tree, pad, place_aligned, put16, put32, put64, sig, Rebuilt, AMAP_FIRST,
+    BBTENTRY, BLOCK_ALIGN, ESSENTIAL, MAP_SLOTS, NBTENTRY, PAGE, PTYPE_BBT, PTYPE_NBT,
 };
-use std::io::{Seek, SeekFrom, Write};
+use std::io::Write;
 
 /// The most a PST data block can hold: 8KB all in, less the 16-byte trailer.
 /// MS-PST 2.2.2.8.
@@ -125,7 +125,8 @@ pub(crate) fn load(pst: &mut Pst, n: &Node, problems: &mut Vec<String>) -> Resul
         return Ok(l);
     }
     let what = format!("node 0x{:X}", n.nid);
-    Ok(fit(l, pst.wide_heaps(), &what, problems))
+    let contents = n.nid_type() == NID_TYPE_CONTENTS;
+    Ok(fit(l, pst.wide_heaps(), contents, &what, problems))
 }
 
 fn load_raw(pst: &mut Pst, data: u64, sub: u64, nid: u32, depth: u32) -> Result<Loaded, String> {
@@ -393,6 +394,8 @@ const PID_FINDER: u16 = 0x35E7;
 const PID_PST_PASSWORD: u16 = 0x67FF;
 /// The message store's node. MS-PST 2.4.1.
 const NID_MESSAGE_STORE: u32 = 0x21;
+/// The table a folder lists its messages in.
+const NID_TYPE_CONTENTS: u8 = 0x0E;
 
 /// An OST's message store, made into one a PST can be opened with.
 ///
@@ -604,6 +607,11 @@ pub(crate) fn finish(
     nbt.sort_by_key(|(k, _)| *k);
     let blocks = o.bbt.len();
     let bbt = std::mem::take(&mut o.bbt);
+    let nids: Vec<u32> = nbt.iter().map(|(k, _)| *k as u32).collect();
+    let runs: Vec<(u64, u64)> = bbt
+        .iter()
+        .map(|(_, e)| (u64le(e, 8), block_span(u16le(e, 16))))
+        .collect();
     let mut next = o.pos;
     let mut next_bid = o.next << 2;
     let (nbt_bid, nbt_at, nbt_pages) =
@@ -616,7 +624,7 @@ pub(crate) fn finish(
         o.f.write_all(page).map_err(|e| o.io(e))?;
         o.pos += page.len() as u64;
     }
-    let eof = o.pos.div_ceil(BLOCK_ALIGN) * BLOCK_ALIGN;
+    let eof = crate::maps::file_end(o.pos);
     pad(&mut o.f, &mut o.pos, eof).map_err(|e| o.io(e))?;
 
     // Now the header, over the placeholder left at the front. Most of it is the source's
@@ -626,36 +634,22 @@ pub(crate) fn finish(
     put16(&mut header, 10, VER_UNICODE); // wVer: 512-byte pages
     put16(&mut header, 12, VER_CLIENT); // wVerClient to match
     header[513] = 0; // bCryptMethod: the blocks went out plain
-    put64(&mut header, 184, eof); // ibFileEof
-    put64(&mut header, 216, nbt_bid); // ROOT.BREFNBT
-    put64(&mut header, 224, nbt_at);
-    put64(&mut header, 232, bbt_bid); // ROOT.BREFBBT
-    put64(&mut header, 240, bbt_at);
-    header[248] = 0; // fAMapValid = INVALID_AMAP
-    put64(
-        &mut header,
-        192,
-        AMAP_FIRST + (eof - AMAP_FIRST) / AMAP_EVERY * AMAP_EVERY,
-    );
-    put64(&mut header, 200, 0); // cbAMapFree
-    put64(&mut header, 208, 0); // cbPMapFree
-    put64(&mut header, OFF_BID_NEXT_P, next_bid);
-    put64(&mut header, OFF_BID_NEXT_B, next_bid);
-    // The partial checksum covers everything up to bidNextB, the full one takes that in
-    // too, and neither range includes either checksum field. Computed before being
-    // written, because the second range covers the first one's result.
-    let partial = crc32(&header[8..8 + 471]);
-    put32(&mut header, 4, partial);
-    let full = crc32(&header[8..8 + 516]);
-    put32(&mut header, 524, full);
-
+    let pages = nbt_pages
+        .iter()
+        .chain(&bbt_pages)
+        .map(|(at, _)| (*at, PAGE));
+    let laid = Laid {
+        nbt: (nbt_bid, nbt_at),
+        bbt: (bbt_bid, bbt_at),
+        next_bid,
+        eof,
+        nodes: &mut nids.into_iter(),
+        runs: &mut runs.into_iter().chain(pages),
+    };
     let name = o.name.clone();
     let io = |e: std::io::Error| format!("{name}: {e}");
-    o.f.flush().map_err(io)?;
-    let mut f = o.f.into_inner().map_err(|e| format!("{name}: {e}"))?;
-    f.seek(SeekFrom::Start(0)).map_err(io)?;
-    f.write_all(&header).map_err(io)?;
-    f.flush().map_err(io)?;
+    crate::maps::seal(&mut o.f, header, laid).map_err(io)?;
+    let f = o.f.into_inner().map_err(|e| format!("{name}: {e}"))?;
     // On disk, not only handed to the OS: a split reads each part back to check it, and
     // a part that a power cut could still take away should not be called finished.
     f.sync_all().map_err(io)?;
@@ -665,6 +659,7 @@ pub(crate) fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ltp::read_tc;
 
     /// Every block of a node's data stream, so the two files can be held against each
     /// other at the level the conversion actually promises: the same bytes, in the same
@@ -741,14 +736,7 @@ mod tests {
         assert!(!pst.is_ost, "the output should say it is a PST");
         assert_eq!(pst.crypt, crate::ndb::Crypt::None, "blocks went out plain");
 
-        // The maps go out invalid on purpose and a reader is right to say so; anything
-        // else means a structure this wrote does not check out against its own checksum.
-        let unexpected: Vec<_> = pst
-            .warnings
-            .iter()
-            .filter(|w| !w.contains("allocation map"))
-            .collect();
-        assert!(unexpected.is_empty(), "{unexpected:?}");
+        crate::maps::check(out);
 
         let after = pst.nodes();
         assert_eq!(after.len(), nodes.len(), "a node went missing");
@@ -762,8 +750,22 @@ mod tests {
                 "node 0x{:X} changed parent",
                 n.nid
             );
-            // The store is the one node rebuilt on purpose; it has a test of its own.
-            if n.nid != NID_MESSAGE_STORE {
+            // Two kinds of node are rebuilt on purpose. The store has a test of its own,
+            // and a contents table gains columns and has to keep everything it had.
+            if n.nid_type() == NID_TYPE_CONTENTS {
+                let was = read_tc(&mut ost, n.bid_data, n.bid_sub).unwrap();
+                let now = read_tc(&mut pst, m.bid_data, m.bid_sub).unwrap();
+                assert_eq!(was.rows.len(), now.rows.len(), "node 0x{:X}", n.nid);
+                for (a, b) in was.rows.iter().zip(&now.rows) {
+                    let (x, y) = (format!("{:?}", a.props), format!("{:?}", b.props));
+                    assert_eq!((a.id, x), (b.id, y), "node 0x{:X}", n.nid);
+                }
+                let tags = crate::repage::columns(&mut pst, &m);
+                assert!(tags.is_sorted(), "node 0x{:X}: {tags:X?}", n.nid);
+                for want in crate::repage::REPLICATION {
+                    assert!(tags.contains(&want), "node 0x{:X}: {tags:X?}", n.nid);
+                }
+            } else if n.nid != NID_MESSAGE_STORE {
                 assert_eq!(
                     stream(&mut ost, n.bid_data),
                     stream(&mut pst, m.bid_data),

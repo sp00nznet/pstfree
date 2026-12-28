@@ -23,6 +23,7 @@
 //! None of those can pass by accident, which is the property that makes a synthetic
 //! fixture worth having at all.
 
+use pstfree::ltp::{read_node_pc, read_tc};
 use pstfree::ndb::{crc32, Pst};
 
 const PAGE: usize = 512;
@@ -467,4 +468,224 @@ fn find_block(bytes: &[u8], bid: u32) -> Option<usize> {
         end += ALIGN;
     }
     None
+}
+
+/// The most an ANSI block holds: 8192, less a 12-byte trailer. Four bytes more than a
+/// Unicode one, so a heap of full pages does not fit and has to be rebuilt.
+const ANSI_BLOCK: usize = 8180;
+
+/// A heap over as many full pages as it takes. MS-PST 2.3.1.
+struct Heap(Vec<Vec<Vec<u8>>>);
+
+impl Heap {
+    fn alloc(&mut self, b: Vec<u8>) -> u32 {
+        let page = self.0.last().unwrap();
+        let used: usize = page.iter().map(|a| a.len() + 2).sum();
+        if used + b.len() + 24 > ANSI_BLOCK {
+            self.0.push(Vec::new());
+        }
+        let at = self.0.len() - 1;
+        self.0[at].push(b);
+        (at as u32) << 16 | (self.0[at].len() as u32) << 5
+    }
+
+    fn bth(&mut self, key: u8, records: Vec<u8>, entry: u8) -> u32 {
+        let root = self.alloc(records);
+        self.alloc([&[0xB5, key, entry, 0][..], &root.to_le_bytes()].concat())
+    }
+
+    fn blocks(&self, client: u8, root: u32) -> Vec<Vec<u8>> {
+        assert!(
+            self.0.len() > 2 && self.0.len() < 9,
+            "{} pages",
+            self.0.len()
+        );
+        let mut out = Vec::new();
+        for (i, page) in self.0.iter().enumerate() {
+            let mut b = vec![0u8; if i == 0 { 12 } else { 2 }];
+            let mut offs = vec![b.len()];
+            for a in page {
+                b.extend(a);
+                offs.push(b.len());
+            }
+            let map_len = 4 + 2 * offs.len();
+            let map = if i + 1 == self.0.len() {
+                b.len().next_multiple_of(2)
+            } else {
+                ANSI_BLOCK - map_len
+            };
+            b.resize(map + map_len, 0);
+            put16(&mut b, 0, map as u16);
+            put16(&mut b, map, page.len() as u16);
+            for (k, o) in offs.iter().enumerate() {
+                put16(&mut b, map + 4 + 2 * k, *o as u16);
+            }
+            out.push(b);
+        }
+        out[0][2] = 0xEC;
+        out[0][3] = client;
+        put32(&mut out[0], 4, root);
+        out
+    }
+}
+
+impl Build {
+    /// Blocks and an XBLOCK over them, under ids from `bid` up. Returns the XBLOCK's.
+    fn stream(&mut self, bid: u32, blocks: &[Vec<u8>]) -> u32 {
+        let mut x = vec![1u8, 1, 0, 0, 0, 0, 0, 0];
+        put16(&mut x, 2, blocks.len() as u16);
+        put32(&mut x, 4, blocks.iter().map(Vec::len).sum::<usize>() as u32);
+        for (i, b) in blocks.iter().enumerate() {
+            let id = bid + 4 * i as u32;
+            self.block(id, b);
+            x.extend(id.to_le_bytes());
+        }
+        let id = (bid + 4 * blocks.len() as u32) | 2;
+        self.block(id, &x);
+        id
+    }
+}
+
+/// A folder's table and a message, each too big for one heap page. The OST version of
+/// this is `big_heaps.rs`; an ANSI file has the ordinary heap ids, blocks 4 bytes longer
+/// than a Unicode PST's, and text that is not UTF-16.
+#[test]
+fn big_ansi_heaps_are_rebuilt_for_a_unicode_pst() {
+    const ROWS: u32 = 430;
+    const W: usize = 20;
+    let row_id = |i: u32| (0x10000 + i) << 5 | 4;
+    let subject = |i: u32| format!("subject {i} ").repeat(5);
+    let value = |i: u32| format!("value {i} ").repeat(60);
+
+    let mut h = Heap(vec![vec![]]);
+    let (mut rows, mut index) = (Vec::new(), Vec::new());
+    for i in 0..ROWS {
+        let mut r = vec![0u8; W];
+        put32(&mut r, 0, row_id(i));
+        put32(&mut r, 4, i);
+        put32(&mut r, 8, h.alloc(subject(i).into_bytes()));
+        put32(&mut r, 12, i * 3);
+        r[16] = 0xF0;
+        rows.push(r);
+        index.extend([row_id(i).to_le_bytes(), i.to_le_bytes()].concat());
+    }
+    // An ANSI row index sends a row id to a 2-byte row number.
+    let index: Vec<u8> = index.chunks(8).flat_map(|e| e[..6].to_vec()).collect();
+    let index = h.bth(4, index, 2);
+    let mut info = vec![0x7C, 4];
+    for v in [16u16, 16, 16, W as u16] {
+        info.extend(v.to_le_bytes());
+    }
+    for v in [index, 0x3F, 0] {
+        info.extend(v.to_le_bytes());
+    }
+    for (tag, ib, bit) in [
+        (0x0037_001Eu32, 8u8, 2u8),
+        (0x0E08_0003, 12, 3),
+        (0x67F2_0003, 0, 0),
+        (0x67F3_0003, 4, 1),
+    ] {
+        info.extend(tag.to_le_bytes());
+        info.extend([ib, 0, 4, bit]);
+    }
+    let root = h.alloc(info);
+    let table = h.blocks(0x7C, root);
+
+    let mut h = Heap(vec![vec![]]);
+    let mut records = Vec::new();
+    for i in 0..40u32 {
+        let hid = h.alloc(value(i).into_bytes());
+        records.extend((0x6800 + i as u16).to_le_bytes());
+        records.extend(0x001Eu16.to_le_bytes());
+        records.extend(hid.to_le_bytes());
+    }
+    let root = h.bth(2, records, 6);
+    let message = h.blocks(0xBC, root);
+
+    let mut b = Build::new();
+    b.block(BID_STORE, STORE);
+    b.block(BID_ROOT, ROOT);
+    let table = b.stream(0x100, &table);
+    let message = b.stream(0x200, &message);
+    // Whole rows a block, and each block but the last full.
+    let mut cells: Vec<Vec<u8>> = rows.chunks(ANSI_BLOCK / W).map(|c| c.concat()).collect();
+    let last = cells.len() - 1;
+    cells[..last]
+        .iter_mut()
+        .for_each(|c| c.resize(ANSI_BLOCK, 0));
+    assert!(last > 0);
+    let cells = b.stream(0x300, &cells);
+    let mut sl = vec![2u8, 0, 1, 0];
+    for v in [0x3Fu32, cells, 0] {
+        sl.extend(v.to_le_bytes());
+    }
+    b.block(0x400 | 2, &sl);
+    b.node(0x21, BID_STORE, 0, 0);
+    b.node(0x122, BID_ROOT, 0, 0);
+    b.node(0x802E, table, 0x400 | 2, 0);
+    b.node(row_id(0), message, 0, 0x8022);
+
+    let p = write("pstfree-ansi-big.pst", &b.finish(0));
+    let out = std::env::temp_dir().join("pstfree-ansi-big-out.pst");
+    let check = |pst: &mut Pst| {
+        let nodes = pst.nodes();
+        let find = |nid: u32| *nodes.iter().find(|n| n.nid == nid).unwrap();
+        let n = find(0x802E);
+        let tc = read_tc(pst, n.bid_data, n.bid_sub).expect("the table should read");
+        assert_eq!(tc.rows.len(), ROWS as usize);
+        for (r, i) in tc.rows.iter().zip(0..) {
+            assert_eq!(r.id, row_id(i));
+            assert_eq!(r.int(0x0E08), Some(i as i64 * 3), "row {i}");
+            assert_eq!(r.str(0x0037), Some(&subject(i)[..]), "row {i}");
+        }
+        let pc = read_node_pc(pst, &find(row_id(0))).expect("the message should read");
+        for i in 0..40 {
+            assert_eq!(pc.str(0x6800 + i as u16), Some(&value(i)[..]));
+        }
+        assert!(pst.warnings.is_empty(), "{:?}", pst.warnings);
+        (n.bid_data, find(row_id(0)).bid_data, n.bid_sub)
+    };
+    let mut src = Pst::open(p.to_str().unwrap()).unwrap();
+    check(&mut src);
+    let nodes = src.nodes();
+    let r = pstfree::convert::convert(&mut src, &nodes, out.to_str().unwrap(), &mut |_, _| {})
+        .expect("the conversion should run");
+    assert!(r.problems.is_empty(), "{:?}", r.problems);
+
+    let mut back = Pst::open(out.to_str().unwrap()).unwrap();
+    let (table, message, sub) = check(&mut back);
+    let rows = back.subnodes(sub).unwrap()[&0x3F].data;
+    for bid in [table, message, rows] {
+        let blocks = back.node_blocks(bid).unwrap();
+        assert!(blocks.len() > 1);
+        assert!(blocks.iter().rev().skip(1).all(|b| b.len() == 8176));
+        if bid != rows {
+            for b in &blocks {
+                let map = u16::from_le_bytes([b[0], b[1]]) as usize;
+                let count = u16::from_le_bytes([b[map], b[map + 1]]) as usize;
+                assert_eq!(
+                    map + 4 + 2 * (count + 1),
+                    b.len(),
+                    "the map closes the page"
+                );
+            }
+        }
+    }
+    // The row index: 4-byte row numbers now, and still in order.
+    let blocks = back.node_blocks(table).unwrap();
+    let item = |hid: &[u8]| {
+        let hid = u32::from_le_bytes(hid.try_into().unwrap()) as usize;
+        let b = &blocks[hid >> 16];
+        let at = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]) as usize;
+        let map = at(0) + 2 + 2 * (hid >> 5 & 0x7FF);
+        &b[at(map)..at(map + 2)]
+    };
+    let header = item(&item(&blocks[0][4..8])[10..14]);
+    assert_eq!(header[..4], [0xB5, 4, 4, 0]);
+    let want: Vec<u8> = (0..ROWS)
+        .flat_map(|i| [row_id(i).to_le_bytes(), i.to_le_bytes()].concat())
+        .collect();
+    assert_eq!(item(&header[4..8]), want);
+    let _ = std::fs::remove_file(p);
+    let _ = std::fs::remove_file(out);
 }

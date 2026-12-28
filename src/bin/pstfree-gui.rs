@@ -19,7 +19,7 @@ use pstfree::ltp::{
 use pstfree::ndb::{Block, Node, Pst};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{CreateFontIndirectW, CreateSolidBrush, HFONT};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::*;
@@ -41,6 +41,40 @@ const ID_QUIT: usize = 106;
 const ID_FIND: usize = 107;
 const ID_EXPORT_FOLDER: usize = 108;
 const ID_EXPORT_MESSAGE: usize = 109;
+/// The first of [`SPLITS`]; the rest follow it.
+const ID_SPLIT: usize = 200;
+
+/// Every kind of export, for the File menu and for the arrow on the Export button, so the
+/// two cannot offer different things. Id 0 is a separator.
+const EXPORTS: [(usize, &str); 7] = [
+    (ID_EXPORT_EML, "Export everything as &.eml..."),
+    (ID_EXPORT_MBOX, "Export everything as m&box..."),
+    (ID_EXPORT_MSG, "Export everything as .m&sg..."),
+    // The same job as Repair. Somebody converting an OST looks under Export for it,
+    // and the first person to do it for real said so (issue #1).
+    (
+        ID_REBUILD,
+        "Export everything as a .&pst (converts an OST)...",
+    ),
+    (0, ""),
+    (ID_EXPORT_FOLDER, "Export this &folder as .eml..."),
+    (ID_EXPORT_MESSAGE, "Export this &message as .eml..."),
+];
+
+/// The ways to split a file, as (label, --max-size, --by).
+///
+/// ponytail: a menu, not a dialog. Any other size, exact dates, or a period and a size
+/// together are on the command line; add a dialog if people ask the window for those.
+const SPLITS: [(&str, &str, &str); 8] = [
+    ("One for each &year...", "", "year"),
+    ("One for each &quarter...", "", "quarter"),
+    ("One for each &month...", "", "month"),
+    ("Under &2 GB each...", "2GB", ""),
+    ("Under &5 GB each...", "5GB", ""),
+    ("Under &10 GB each...", "10GB", ""),
+    ("Under 2&0 GB each...", "20GB", ""),
+    ("Under &45 GB each...", "45GB", ""),
+];
 
 /// The icons, embedded.
 ///
@@ -278,7 +312,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_NOTIFY => {
             let app = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
             if !app.is_null() {
-                notify(&mut *app, lp);
+                notify(hwnd, &mut *app, lp);
             }
             0
         }
@@ -492,6 +526,12 @@ unsafe fn create_children(hwnd: HWND) {
     );
     SendMessageW(toolbar, WM_SETFONT, font as WPARAM, 1);
     SendMessageW(toolbar, TB_BUTTONSTRUCTSIZE, size_of::<TBBUTTON>(), 0);
+    SendMessageW(
+        toolbar,
+        TB_SETEXTENDEDSTYLE,
+        0,
+        TBSTYLE_EX_DRAWDDARROWS as LPARAM,
+    );
 
     // Scaled off the system's small-icon metric rather than fixed at 24, so the buttons
     // are the size of everything else on a display running at 150%.
@@ -522,7 +562,12 @@ unsafe fn create_children(hwnd: HWND) {
         b.iBitmap = i as i32;
         b.idCommand = id as i32;
         b.fsState = TBSTATE_ENABLED as u8;
-        b.fsStyle = BTNS_AUTOSIZE as u8;
+        // Export has more than one kind, so it gets an arrow with the rest under it. The
+        // button itself still does what it always did.
+        b.fsStyle = match id {
+            ID_EXPORT_EML => BTNS_AUTOSIZE | BTNS_DROPDOWN,
+            _ => BTNS_AUTOSIZE,
+        } as u8;
         b.iString = labels[i].as_ptr() as isize;
         buttons.push(b);
     }
@@ -615,37 +660,22 @@ unsafe fn create_children(hwnd: HWND) {
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(app) as isize);
 
     let menu = CreateMenu();
-    let file = CreateMenu();
-    let items = [
-        (ID_OPEN, "&Open PST or OST...\tCtrl+O"),
-        (0, ""),
-        (ID_EXPORT_EML, "Export everything as &.eml..."),
-        (ID_EXPORT_MBOX, "Export everything as m&box..."),
-        (ID_EXPORT_MSG, "Export everything as .m&sg..."),
-        // The same job as Repair. Somebody converting an OST looks under Export for it,
-        // and the first person to do it for real said so (issue #1).
-        (
-            ID_REBUILD,
-            "Export everything as a .&pst (converts an OST)...",
-        ),
-        (0, ""),
-        (ID_EXPORT_FOLDER, "Export this &folder as .eml..."),
-        (ID_EXPORT_MESSAGE, "Export this &message as .eml..."),
-        (0, ""),
-        (ID_FIND, "F&ind in this file\tCtrl+F"),
-        (ID_REBUILD, "&Repair to a new .pst..."),
-        (ID_REPORT, "&What is wrong with this file"),
-        (0, ""),
-        (ID_QUIT, "E&xit"),
-    ];
-    for (id, label) in items {
-        if id == 0 {
-            AppendMenuW(file, MF_SEPARATOR, 0, std::ptr::null());
-        } else {
-            let l = wide(label);
-            AppendMenuW(file, MF_STRING, id, l.as_ptr());
-        }
-    }
+    let file = CreatePopupMenu();
+    append(file, &[(ID_OPEN, "&Open PST or OST...\tCtrl+O"), (0, "")]);
+    append(file, &EXPORTS);
+    append(file, &[(0, "")]);
+    append_splits(file);
+    append(
+        file,
+        &[
+            (0, ""),
+            (ID_FIND, "F&ind in this file\tCtrl+F"),
+            (ID_REBUILD, "&Repair to a new .pst..."),
+            (ID_REPORT, "&What is wrong with this file"),
+            (0, ""),
+            (ID_QUIT, "E&xit"),
+        ],
+    );
     let f = wide("&File");
     AppendMenuW(menu, MF_POPUP, file as usize, f.as_ptr());
     SetMenu(hwnd, menu);
@@ -671,6 +701,57 @@ unsafe fn create_children(hwnd: HWND) {
     );
     let title = wide(&format!("pstfree {VERSION}"));
     SetWindowTextW(hwnd, title.as_ptr());
+}
+
+unsafe fn append(menu: HMENU, items: &[(usize, &str)]) {
+    for (id, label) in items {
+        if *id == 0 {
+            AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+        } else {
+            AppendMenuW(menu, MF_STRING, *id, wide(label).as_ptr());
+        }
+    }
+}
+
+unsafe fn append_splits(menu: HMENU) {
+    let sub = CreatePopupMenu();
+    for (i, (label, ..)) in SPLITS.iter().enumerate() {
+        append(sub, &[(ID_SPLIT + i, label)]);
+    }
+    let label = wide("Spli&t into smaller .pst files");
+    AppendMenuW(menu, MF_POPUP, sub as usize, label.as_ptr());
+}
+
+/// The menu under the arrow on the Export button.
+unsafe fn export_menu(hwnd: HWND, app: &App) {
+    use windows_sys::Win32::Graphics::Gdi::MapWindowPoints;
+    let mut rc: RECT = std::mem::zeroed();
+    SendMessageW(
+        app.toolbar,
+        TB_GETRECT,
+        ID_EXPORT_EML,
+        &mut rc as *mut _ as LPARAM,
+    );
+    MapWindowPoints(
+        app.toolbar,
+        std::ptr::null_mut(),
+        &mut rc as *mut _ as *mut _,
+        2,
+    );
+    let menu = CreatePopupMenu();
+    append(menu, &EXPORTS);
+    append(menu, &[(0, "")]);
+    append_splits(menu);
+    TrackPopupMenu(
+        menu,
+        TPM_LEFTALIGN | TPM_TOPALIGN,
+        rc.left,
+        rc.bottom,
+        0,
+        hwnd,
+        std::ptr::null(),
+    );
+    DestroyMenu(menu);
 }
 
 /// Toolbar and search box across the top, folders down the left, and the rest split
@@ -742,6 +823,9 @@ unsafe fn command(hwnd: HWND, app: &mut App, id: usize) {
         ID_EXPORT_MESSAGE => do_export(hwnd, app, Format::Eml, Scope::Message),
         ID_FIND => do_find(hwnd, app),
         ID_REBUILD => do_rebuild(hwnd, app),
+        _ if (ID_SPLIT..ID_SPLIT + SPLITS.len()).contains(&id) => {
+            do_split(hwnd, app, id - ID_SPLIT)
+        }
         ID_REPORT => do_report(hwnd, app),
         ID_QUIT => {
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
@@ -801,13 +885,13 @@ unsafe fn pick_save(hwnd: HWND) -> Option<String> {
 }
 
 /// Pick a directory, using the folder-browser rather than the file dialog.
-unsafe fn pick_folder(hwnd: HWND) -> Option<String> {
+unsafe fn pick_folder(hwnd: HWND, title: &str) -> Option<String> {
     use windows_sys::Win32::UI::Shell::{
         SHBrowseForFolderW, SHGetPathFromIDListW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS,
         BROWSEINFOW,
     };
 
-    let title = wide("Choose an empty folder to export into");
+    let title = wide(title);
     let mut bi: BROWSEINFOW = std::mem::zeroed();
     bi.hwndOwner = hwnd;
     bi.lpszTitle = title.as_ptr();
@@ -1042,9 +1126,10 @@ unsafe fn fill_tree(app: &mut App) {
     }
 }
 
-unsafe fn notify(app: &mut App, lp: LPARAM) {
+unsafe fn notify(hwnd: HWND, app: &mut App, lp: LPARAM) {
     let nmhdr = &*(lp as *const NMHDR);
     match (nmhdr.idFrom as isize, nmhdr.code) {
+        (_, TBN_DROPDOWN) if nmhdr.hwndFrom == app.toolbar => export_menu(hwnd, app),
         (ID_TREE, TVN_SELCHANGEDW) => {
             let nm = &*(lp as *const NMTREEVIEWW);
             show_folder(app, nm.itemNew.lParam as u32);
@@ -1205,19 +1290,15 @@ unsafe fn do_export(hwnd: HWND, app: &mut App, format: Format, scope: Scope) {
                 );
                 return;
             };
-            // Every folder node is kept so the message still lands in the right place in
-            // the exported tree rather than in _no-folder.
-            let nodes = app
-                .nodes
-                .iter()
-                .filter(|n| n.nid_type() == 0x02 || n.nid == node.nid)
-                .copied()
-                .collect();
+            // The folders above it come along, so it lands where it was in the mailbox.
+            let nodes = export::subtree(&app.nodes, node.nid);
             (nodes, "One message".to_string())
         }
     };
 
-    let Some(dir) = pick_folder(hwnd) else { return };
+    let Some(dir) = pick_folder(hwnd, "Choose an empty folder to export into") else {
+        return;
+    };
     let root = std::path::PathBuf::from(&dir);
     if root.read_dir().is_ok_and(|mut d| d.next().is_some()) {
         message_box(
@@ -1293,11 +1374,8 @@ unsafe fn do_rebuild(hwnd: HWND, app: &mut App) {
                         );
                     }
                     if r.missing.is_empty() {
-                        msg += "\n\nThe allocation maps go out marked invalid, which is the \
-                            documented way to say 'rebuild these before writing'. Outlook \
-                            reports such a file as not closed properly: run SCANPST over \
-                            it first, which takes seconds. Reopening it here will report \
-                            that one thing on purpose.";
+                        msg += "\n\nThe allocation maps are filled in and valid, so Outlook \
+                            should open this as it is. If it objects, run SCANPST over a copy.";
                     } else {
                         msg += &format!(
                             "\n\nThis file will NOT open: it has no {}. That node's data block \
@@ -1311,6 +1389,59 @@ unsafe fn do_rebuild(hwnd: HWND, app: &mut App) {
                 }
             },
         )
+    });
+}
+
+/// Cut the open file into several, every one checked against it afterwards. The same
+/// `split::split` as `--split`, asked for in the same words.
+unsafe fn do_split(hwnd: HWND, app: &mut App, choice: usize) {
+    use pstfree::split::{parse_period, parse_size, split, Event, Plan};
+    if !ready(hwnd, app) {
+        return;
+    }
+    let (_, size, by) = SPLITS[choice];
+    let plan = Plan {
+        max_bytes: parse_size(size),
+        by: parse_period(by).ok(),
+    };
+    let Some(dir) = pick_folder(hwnd, "Choose a folder to write the smaller files into") else {
+        return;
+    };
+    let source = app.path.clone();
+
+    spawn_job(hwnd, app, "Splitting", move |pst, nodes, on| {
+        // Three passes over the same messages: their dates, writing them, and reading them
+        // back. One bar over all three, so it does not fill up and start again.
+        let mut step = |e: Event| match e {
+            Event::Reading(a, b) => on(a, b * 3),
+            Event::Writing(a, b) => on(b + a, b * 3),
+            Event::Checking(a, b) => on(b * 2 + a, b * 3),
+            Event::Wrote(_) => {}
+        };
+        Done::Text(match split(pst, &nodes, &source, &dir, &plan, &mut step) {
+            Err(e) => format!("Nothing was written.\n\n{e}"),
+            Ok(r) => {
+                let mut msg = format!(
+                    "Split into {} file(s) in {dir}\n\nAll {} message(s) were read back: each \
+                     is in exactly one file, and the same as in the original, which was only \
+                     read.\n",
+                    r.parts.len(),
+                    r.checked.messages
+                );
+                // A message box has no scroll bar, and a mailbox can have 200 months in it.
+                for p in r.parts.iter().take(20) {
+                    let name = p.path.rsplit(['\\', '/']).next().unwrap_or(&p.path);
+                    msg += &format!("\n{name}: {} message(s)", p.messages);
+                }
+                if r.parts.len() > 20 {
+                    msg += &format!("\n... and {} more", r.parts.len() - 20);
+                }
+                for p in &r.problems {
+                    msg += &format!("\n\n{p}");
+                }
+                msg
+            }
+        })
     });
 }
 

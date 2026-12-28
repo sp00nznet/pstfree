@@ -54,6 +54,11 @@ SCANPST's fatal `80040900`, with the full SCANPST logs, a third file that worked
 control, and a pointer to oversized heaps being re-paged as the place to look. That was the
 place. Also suggested `--convert`, and an export of everything from the File menu.
 
+**Most of v0.7.0** (same issue): the menu of exports under the toolbar button and keeping
+empty folders in an `.eml` export were both their suggestions. Their SCANPST logs are what
+showed the cost of blank allocation maps, and named the five columns every converted folder
+was missing.
+
 ### Ganesh8787 ([@Ganesh8787](https://github.com/Ganesh8787))
 **The same fatal `80040900`, independently**
 ([#3](https://github.com/sp00nznet/pstfree/issues/3), fixed in v0.6.0): from an OST of

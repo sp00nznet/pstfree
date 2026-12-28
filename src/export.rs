@@ -74,6 +74,19 @@ pub fn export(
     let total = nodes.iter().filter(|n| n.nid_type() == 0x04).count() as u64;
     let mut done = 0u64;
 
+    // Every folder asked for, whether or not anything is in it, so what comes out is the
+    // tree that went in. An mbox is a file and not a folder, and an empty one says nothing.
+    if format != Format::Mbox {
+        for n in nodes.iter().filter(|n| n.nid_type() == 0x02) {
+            let Some(dir) = paths.get(&n.nid) else {
+                continue;
+            };
+            if let Err(e) = std::fs::create_dir_all(dir) {
+                st.errors.push(format!("{}: {e}", dir.display()));
+            }
+        }
+    }
+
     for n in nodes.iter().filter(|n| n.nid_type() == 0x04) {
         done += 1;
         on(done, total);
@@ -98,12 +111,13 @@ pub fn export(
     st
 }
 
-/// The slice of a file's nodes that covers one folder and everything under it.
+/// The slice of a file's nodes that covers one folder and everything under it, or one
+/// message.
 ///
-/// This is all "export just this folder" needs to be: [`export`] writes the messages it
-/// is given and builds its directory tree from the folder nodes, so handing it fewer
-/// messages is the whole of the feature. Every folder node is kept regardless — dropping
-/// them would put the surviving messages in `_no-folder` instead of where they live.
+/// This is all "export just this folder" needs to be: [`export`] writes the folders and
+/// messages it is given, so handing it fewer is the whole of the feature. The folders above
+/// the one asked for are kept too, without their mail, because without them the export
+/// would lose where in the mailbox it came from.
 pub fn subtree(nodes: &[Node], root: u32) -> Vec<Node> {
     let mut want = std::collections::HashSet::from([root]);
     // Children can appear before their parent in the B-tree, so this goes round until it
@@ -119,9 +133,21 @@ pub fn subtree(nodes: &[Node], root: u32) -> Vec<Node> {
             break;
         }
     }
+    // And up. `insert` stops this on a parent chain that loops.
+    let mut keep = want.clone();
+    let mut at = root;
+    while let Some(n) = nodes.iter().find(|n| n.nid == at) {
+        if !keep.insert(n.nid_parent) {
+            break;
+        }
+        at = n.nid_parent;
+    }
     nodes
         .iter()
-        .filter(|n| n.nid_type() == 0x02 || want.contains(&n.nid_parent))
+        .filter(|n| match n.nid_type() {
+            0x02 => keep.contains(&n.nid),
+            _ => n.nid == root || want.contains(&n.nid_parent),
+        })
         .copied()
         .collect()
 }
@@ -980,5 +1006,66 @@ mod tests {
             rfc5322_date(125_911_584_000_000_000),
             "Sat, 1 Jan 2000 00:00:00 +0000"
         );
+    }
+
+    /// An export has the folders the mailbox has, empty ones included (asked for in
+    /// issue #1), and an export of one folder has that one and the way down to it.
+    #[test]
+    fn empty_folders_are_exported_and_only_the_ones_asked_for() {
+        let src = "tests/data/dist-list.pst";
+        if !Path::new(src).exists() {
+            eprintln!("skipping: run tests/fetch-fixtures.ps1");
+            return;
+        }
+        let mut pst = Pst::open(src).unwrap();
+        let nodes = pst.nodes();
+        let folders: Vec<Node> = nodes
+            .iter()
+            .filter(|n| n.nid_type() == 0x02)
+            .copied()
+            .collect();
+        let names: BTreeMap<u32, String> = folders
+            .iter()
+            .map(|n| {
+                let pc = read_node_pc(&mut pst, n).unwrap();
+                let name = pc.str(PID_DISPLAY_NAME).unwrap_or("").to_string();
+                (n.nid, name)
+            })
+            .collect();
+        let root = std::env::temp_dir().join("pstfree-empty-folders");
+        let paths = folder_paths(&nodes, &names, &root);
+        let holds = |f: &Node| {
+            nodes
+                .iter()
+                .any(|m| m.nid_type() == 4 && m.nid_parent == f.nid)
+        };
+        let empty = folders
+            .iter()
+            .find(|f| f.nid_parent != NID_ROOT_FOLDER && f.nid != NID_ROOT_FOLDER && !holds(f))
+            .expect("an empty folder below the top level");
+
+        let mut run = |which: &[Node], format| {
+            let _ = std::fs::remove_dir_all(&root);
+            let st = export(&mut pst, which, &names, &root, format, &mut |_, _| {});
+            assert!(st.errors.is_empty(), "{:?}", st.errors);
+            let there = folders.iter().filter(|f| paths[&f.nid].is_dir());
+            (st.messages, there.map(|f| f.nid).collect::<Vec<_>>())
+        };
+        let all: Vec<u32> = folders.iter().map(|f| f.nid).collect();
+        assert_eq!(run(&nodes, Format::Eml), (4, all));
+
+        let (messages, there) = run(&subtree(&nodes, empty.nid), Format::Eml);
+        assert_eq!(messages, 0);
+        assert!(there.contains(&empty.nid) && there.contains(&empty.nid_parent));
+        assert!(
+            there.len() < folders.len(),
+            "it should not bring its siblings"
+        );
+
+        let message = nodes.iter().find(|n| n.nid_type() == 4).unwrap();
+        let (messages, there) = run(&subtree(&nodes, message.nid), Format::Msg);
+        assert_eq!(messages, 1, "one message is one message");
+        assert!(there.contains(&message.nid_parent) && !there.contains(&empty.nid));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
